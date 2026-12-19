@@ -199,6 +199,8 @@ class View:
             "/findings         List audit findings or proposed properties",
             "/finding LC-001   Inspect a Solana security finding in detail",
             "/surface          Inspect Solana Attack-Surface Privilege Matrix & Readiness",
+            "/graph [--json]   Inspect Cross-File Workspace Call Graph, PDA & state matrix",
+            "/poc [LC-001 ...] Generate offline Solana exploit PoC templates (litesvm/anchor)",
             "/contracts        Inspect inline /// @leancat Rust contracts & Lean 4 signatures",
             "/exploits [query] Browse or search historic Solana exploit playbooks",
             "/aeneas           Show Aeneas Rust-to-Lean 4 extraction readiness & refactor hints",

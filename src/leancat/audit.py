@@ -14,6 +14,12 @@ from leancat.analyze.lean_detectors import run_lean_detectors
 from leancat.analyze.lean_parser import LeanIR, parse_lean_ir
 from leancat.analyze.native_solana import analyze_native_solana
 from leancat.analyze.rust_parser import ProgramIR, parse_program_ir
+from leancat.analyze.workspace_graph import (
+    build_workspace_graph,
+    enrich_ir_with_cross_file_guards,
+    run_cross_file_detectors,
+    suppress_helper_guarded_findings,
+)
 from leancat.audit_passes import (
     CONFIDENCES,
     FV_RECS,
@@ -97,6 +103,10 @@ MULTI_ENTITY_RULES = frozenset({
     "SOL-039",
     "SOL-040",
     "SOL-041",
+    "SOL-042",
+    "SOL-043",
+    "SOL-044",
+    "SOL-045",
     "LEAN-003",
     "CONTRACT-001",
     "CONTRACT-002",
@@ -129,6 +139,13 @@ CONTRACT_RULE_TAXONOMY: Dict[str, Tuple[str, str]] = {
     "CONTRACT-001": ("CWE-862", "Inline Contract: Unenforced Authority / Signer Requirement"),
     "CONTRACT-002": ("CWE-682", "Inline Contract: Unenforced Range Bound or Subtraction Postcondition"),
     "CONTRACT-003": ("CWE-835", "Inline Contract: Violated @leancat total Liveness / Termination"),
+}
+
+CROSS_FILE_RULE_TAXONOMY: Dict[str, Tuple[str, str]] = {
+    "SOL-042": ("CWE-330", "Cross-File: PDA Seed Namespace Collision"),
+    "SOL-043": ("CWE-863", "Cross-File: Unprotected State Mutation Write-Path Asymmetry"),
+    "SOL-044": ("CWE-470", "Cross-File: Unchecked CPI Helper Forwarding"),
+    "SOL-045": ("CWE-672", "Cross-File: Account Closure / Revival Asymmetry"),
 }
 
 
@@ -216,6 +233,10 @@ def _serialize_finding(finding: AuditFinding) -> Dict[str, Any]:
         cwe, taxonomy = CONTRACT_RULE_TAXONOMY[finding.rule_id]
         raw.setdefault("cwe", cwe)
         raw.setdefault("taxonomy", taxonomy)
+    elif finding.rule_id in CROSS_FILE_RULE_TAXONOMY:
+        cwe, taxonomy = CROSS_FILE_RULE_TAXONOMY[finding.rule_id]
+        raw.setdefault("cwe", cwe)
+        raw.setdefault("taxonomy", taxonomy)
     data = tag_finding_taxonomy(raw)
     skeptic_note = getattr(finding, "skeptic_note", "")
     if skeptic_note:
@@ -246,6 +267,9 @@ def run_security_audit(
     )
     ir.lean_ir = lean_ir
 
+    workspace_graph = build_workspace_graph(ir, workspace.rust_files)
+    enrich_ir_with_cross_file_guards(ir, workspace_graph, workspace.rust_files)
+
     contracts = parse_leancat_contracts(ir)
 
     findings = run_static_detectors(ir)
@@ -253,8 +277,10 @@ def run_security_audit(
     findings.extend(run_exploit_detectors(ir))
     native_findings, native_summary = analyze_native_solana(ir)
     findings.extend(native_findings)
+    findings.extend(run_cross_file_detectors(ir, workspace_graph, workspace.rust_files))
     findings.extend(run_lean_detectors(lean_ir))
     findings.extend(check_contract_alignment(ir, contracts))
+    findings = suppress_helper_guarded_findings(findings, ir, workspace_graph)
     findings = _sort_dedupe_and_number(findings)
 
     raw_matched_exploits = retrieve_relevant_exploits(ir, workspace)
@@ -333,6 +359,7 @@ def run_security_audit(
         "spec_source": spec_source,
         "inferred_spec": spec_items,
         "program_summary": program_summary,
+        "workspace_graph": workspace_graph,
         "native_summary": native_summary,
         "aeneas_readiness": aeneas_readiness,
         "lean_summary": lean_ir.summary_dict(),

@@ -66,11 +66,20 @@ def _md_cell(value: Any) -> str:
     return _md_prose(value).replace("|", "\\|")
 
 
+def _md_fence_block(code: str, lang: str = "rust") -> str:
+    """Wrap code in a CommonMark fenced block with a dynamic backtick fence."""
+    text = str(code or "").rstrip("\n")
+    max_run = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(3, max_run + 1)
+    return f"{fence}{lang}\n{text}\n{fence}"
+
+
 NATIVE_SOLANA_RULES = frozenset({"SOL-026", "SOL-027", "SOL-028", "SOL-029", "SOL-030", "SOL-031"})
 EXPLOIT_POSTMORTEM_RULES = frozenset({
     "SOL-032", "SOL-033", "SOL-034", "SOL-035", "SOL-036",
     "SOL-037", "SOL-038", "SOL-039", "SOL-040", "SOL-041",
 })
+CROSS_FILE_RULES = frozenset({"SOL-042", "SOL-043", "SOL-044", "SOL-045"})
 
 
 def _format_loss_usd(val: Any) -> str:
@@ -97,6 +106,8 @@ def _sarif_rule_tags(rule_id: str) -> List[str]:
         return ["solana", "rust", "contract", "formal-verification", "security"]
     if upper.startswith("LEAN-"):
         return ["lean4", "formal-verification", "security"]
+    if upper in CROSS_FILE_RULES:
+        return ["solana", "rust", "cross-file", "security"]
     if upper in EXPLOIT_POSTMORTEM_RULES:
         return ["solana", "rust", "exploit-postmortem", "security"]
     if upper == "SOL-031":
@@ -117,6 +128,11 @@ def _sarif_rule_help(rule_id: str, category: str) -> str:
         return (
             f"LEAN CAT Lean 4 formal-verification rule {rule_id} ({category}). "
             "Review the flagged proof, axiom, or declaration to eliminate soundness or completeness gaps."
+        )
+    if upper in CROSS_FILE_RULES:
+        return (
+            f"LEAN CAT cross-file Solana workspace graph rule {rule_id} ({category}). "
+            "Verify cross-module PDA seed isolation, shared-state write/pause guards, CPI helper program ID checks, and safe account closure across all files."
         )
     if upper in EXPLOIT_POSTMORTEM_RULES:
         return (
@@ -234,6 +250,7 @@ def render_markdown_report(
     audit_report: Dict[str, Any],
     fv_proposal: Optional[Dict[str, Any]] = None,
     verify_result: Optional[Dict[str, Any]] = None,
+    poc_suite: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render a client-ready Markdown Audit & Formal Verification Dossier."""
     target = audit_report["target"]
@@ -438,6 +455,109 @@ def render_markdown_report(
             lines.append("")
         sec_num += 1
 
+    wg = audit_report.get("workspace_graph")
+    if isinstance(wg, dict):
+        wg_edges = [e for e in (wg.get("cross_file_edges") or []) if isinstance(e, dict)]
+        wg_shared = [s for s in (wg.get("shared_state_accounts") or []) if isinstance(s, dict)]
+        wg_pdas = [p for p in (wg.get("pda_namespaces") or []) if isinstance(p, dict)]
+        if wg_edges or wg_shared or wg_pdas:
+            wg_files = int(wg.get("files_indexed", 0) or 0)
+            wg_prop = int(wg.get("helper_checks_propagated", 0) or 0)
+            lines.extend([
+                f"## {sec_num}. Cross-File Workspace Graph",
+                "",
+                f"- **Files Indexed:** {wg_files} · "
+                f"**Cross-File Call Edges:** {len(wg_edges)} · "
+                f"**Shared State Accounts:** {len(wg_shared)} · "
+                f"**PDA Namespaces:** {len(wg_pdas)} · "
+                f"**Helper Guards Propagated:** {wg_prop}",
+                "",
+            ])
+            if wg_edges:
+                lines.extend([
+                    "### Cross-File Call Edges",
+                    "",
+                    "| Caller | Location | Callee | Propagated Guards |",
+                    "| :--- | :--- | :--- | :--- |",
+                ])
+                for edge in wg_edges:
+                    caller_fn = str(edge.get("caller_fn") or "")
+                    caller_file = str(edge.get("caller_file") or "")
+                    caller_line = edge.get("caller_line", "")
+                    loc = f"{caller_file}:{caller_line}" if caller_file and caller_line else caller_file or "-"
+                    callee_fn = str(edge.get("callee_fn") or "")
+                    callee_file = str(edge.get("callee_file") or "")
+                    callee_lbl = f"{callee_file}::{callee_fn}" if callee_file else callee_fn
+                    guards = ", ".join(str(g) for g in (edge.get("propagated_guards") or []) if str(g).strip()) or "none"
+                    lines.append(
+                        f"| {_md_code(caller_fn, table_cell=True)} "
+                        f"| {_md_code(loc, table_cell=True)} "
+                        f"| {_md_code(callee_lbl, table_cell=True)} "
+                        f"| {_md_cell(guards)} |"
+                    )
+                lines.append("")
+            if wg_shared:
+                lines.extend([
+                    "### Shared State Account Matrix",
+                    "",
+                    "| State Account | Location | Writers | Readers | Cross-File |",
+                    "| :--- | :--- | :--- | :--- | :---: |",
+                ])
+                for st in wg_shared:
+                    st_name = str(st.get("state") or "")
+                    st_file = str(st.get("file") or "")
+                    st_line = st.get("line", "")
+                    loc = f"{st_file}:{st_line}" if st_file and st_line else st_file or "-"
+                    writers = [
+                        f"{w.get('instruction', '')} ({w.get('file', '')})"
+                        if isinstance(w, dict) and w.get("file")
+                        else (str(w.get("instruction", "")) if isinstance(w, dict) else str(w))
+                        for w in (st.get("writers") or [])
+                    ]
+                    readers = [
+                        f"{r.get('instruction', '')} ({r.get('file', '')})"
+                        if isinstance(r, dict) and r.get("file")
+                        else (str(r.get("instruction", "")) if isinstance(r, dict) else str(r))
+                        for r in (st.get("readers") or [])
+                    ]
+                    writers_txt = ", ".join(w for w in writers if w.strip()) or "none"
+                    readers_txt = ", ".join(r for r in readers if r.strip()) or "none"
+                    cross_txt = "**yes**" if st.get("cross_file_access") else "no"
+                    lines.append(
+                        f"| {_md_code(st_name, table_cell=True)} "
+                        f"| {_md_code(loc, table_cell=True)} "
+                        f"| {_md_cell(writers_txt)} "
+                        f"| {_md_cell(readers_txt)} "
+                        f"| {cross_txt} |"
+                    )
+                lines.append("")
+            if wg_pdas:
+                lines.extend([
+                    "### PDA Seed Namespaces",
+                    "",
+                    "| Account | Instruction / Struct | Domain Tag | Seed Signature | Bump | Location |",
+                    "| :--- | :--- | :--- | :--- | :---: | :--- |",
+                ])
+                for pda in wg_pdas:
+                    acct = str(pda.get("account_name") or pda.get("account_type") or "")
+                    owner_ctx = str(pda.get("instruction") or pda.get("struct") or "-")
+                    domain = str(pda.get("domain_tag") or "-")
+                    seed_sig = str(pda.get("seed_signature") or ", ".join(str(x) for x in (pda.get("seeds_raw") or [])) or "-")
+                    bump_txt = "yes" if pda.get("has_bump") else "**no**"
+                    p_file = str(pda.get("file") or "")
+                    p_line = pda.get("line", "")
+                    loc = f"{p_file}:{p_line}" if p_file and p_line else p_file or "-"
+                    lines.append(
+                        f"| {_md_code(acct, table_cell=True)} "
+                        f"| {_md_code(owner_ctx, table_cell=True)} "
+                        f"| {_md_code(domain, table_cell=True)} "
+                        f"| {_md_code(seed_sig, table_cell=True)} "
+                        f"| {bump_txt} "
+                        f"| {_md_code(loc, table_cell=True)} |"
+                    )
+                lines.append("")
+            sec_num += 1
+
     matched_exploits = [
         e for e in (audit_report.get("matched_exploits") or []) if isinstance(e, dict)
     ]
@@ -632,6 +752,59 @@ def render_markdown_report(
             "> **Scope Disclosure:** Not claimed: " + ", ".join(_md_code(x) for x in verify_result.get("not_claimed", [])),
             "",
         ])
+        sec_num += 1
+
+    effective_poc = poc_suite if poc_suite is not None else audit_report.get("poc_suite")
+    if isinstance(effective_poc, dict) and effective_poc.get("pocs"):
+        pocs = [p for p in (effective_poc.get("pocs") or []) if isinstance(p, dict)]
+        if pocs:
+            harness = str(effective_poc.get("harness") or "litesvm")
+            note = str(effective_poc.get("note") or "")
+            lines.extend([
+                f"## {sec_num}. Exploit PoC Harnesses",
+                "",
+                f"- **Harness:** {_md_code(harness)} · **Generated PoCs:** {len(pocs)}",
+            ])
+            if note:
+                lines.append(f"- **Scope / Safety:** {_md_prose(note)}")
+            lines.extend([
+                "",
+                "| Finding | Rule | Severity | Handler | File | Status |",
+                "| :--- | :--- | :---: | :--- | :--- | :--- |",
+            ])
+            for p in pocs:
+                lines.append(
+                    f"| {_md_code(p.get('finding_id', ''), table_cell=True)} "
+                    f"| {_md_code(p.get('rule_id', ''), table_cell=True)} "
+                    f"| **{_md_cell(str(p.get('severity', '')).upper())}** "
+                    f"| {_md_code(p.get('handler', ''), table_cell=True)} "
+                    f"| {_md_code(p.get('filename', ''), table_cell=True)} "
+                    f"| {_md_code(p.get('verification_status', 'generated_unexecuted_template'), table_cell=True)} |"
+                )
+            lines.append("")
+            for p in pocs:
+                fid = _md_prose(p.get("finding_id") or "")
+                rid = _md_prose(p.get("rule_id") or "")
+                title = _md_prose(p.get("title") or "")
+                loc = f"{p.get('file') or ''}:{p.get('line', '')}" if p.get("file") else "-"
+                lines.extend([
+                    f"### [{fid}] {rid} — {title}",
+                    "",
+                    f"- **PoC File:** {_md_code(p.get('filename', ''))} · **Handler:** {_md_code(p.get('handler', ''))} ({_md_code(loc)})",
+                ])
+                if p.get("expected_assertion"):
+                    lines.append(f"- **Expected Assertion:** {_md_prose(p.get('expected_assertion'))}")
+                steps = [s for s in (p.get("attack_steps") or []) if str(s).strip()]
+                if steps:
+                    lines.append("- **Attack Steps:**")
+                    for idx, step in enumerate(steps, 1):
+                        lines.append(f"  {idx}. {_md_prose(step)}")
+                rust_code = str(p.get("rust_code") or "")
+                if rust_code:
+                    lines.append("")
+                    lines.append(_md_fence_block(rust_code, "rust"))
+                lines.append("")
+            sec_num += 1
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -698,6 +871,22 @@ def render_terminal_audit(view: View, audit_report: Dict[str, Any]) -> None:
         )
     if target.get("commit_sha"):
         view.para(f"Commit {target['commit_sha'][:12]}  ·  {target['origin']}", "gray", 2)
+
+    wg = audit_report.get("workspace_graph")
+    if isinstance(wg, dict):
+        wg_files = int(wg.get("files_indexed", 0) or 0)
+        wg_edges = wg.get("cross_file_edges") or []
+        wg_shared = wg.get("shared_state_accounts") or []
+        wg_pdas = wg.get("pda_namespaces") or []
+        wg_prop = int(wg.get("helper_checks_propagated", 0) or 0)
+        if wg_files > 1 or wg_edges:
+            view.para(
+                f"Workspace Graph: {wg_files} file(s) · {len(wg_edges)} cross-file edge(s) · "
+                f"{len(wg_shared)} shared state(s) · {len(wg_pdas)} PDA namespace(s) · "
+                f"{wg_prop} helper guard(s) propagated",
+                "blue",
+                2,
+            )
 
     matched_exploits = [
         e for e in (audit_report.get("matched_exploits") or []) if isinstance(e, dict)
@@ -1131,3 +1320,195 @@ def render_terminal_exploits(
         lean_inv = safe(pb.get("lean_invariant", ""))
         if lean_inv:
             view.para("Lean 4 invariant: " + lean_inv, "gray", 4)
+
+
+def render_terminal_workspace_graph(
+    view: View,
+    graph: Dict[str, Any],
+    *,
+    title: str = "CROSS-FILE WORKSPACE CALL GRAPH",
+) -> None:
+    """Display the cross-file Solana workspace call graph, shared state, PDA namespaces, and helper guards."""
+    g = graph if isinstance(graph, dict) else {}
+    files_indexed = int(g.get("files_indexed", 0) or 0)
+    edges = [e for e in (g.get("cross_file_edges") or []) if isinstance(e, dict)]
+    shared = [s for s in (g.get("shared_state_accounts") or []) if isinstance(s, dict)]
+    pdas = [p for p in (g.get("pda_namespaces") or []) if isinstance(p, dict)]
+    helpers = [h for h in (g.get("helper_functions") or []) if isinstance(h, dict)]
+    propagated = int(g.get("helper_checks_propagated", 0) or 0)
+
+    view.header(
+        safe(title),
+        f"{files_indexed} file(s) indexed  ·  {len(edges)} cross-file edge(s)  ·  "
+        f"{len(shared)} shared state(s)  ·  {len(pdas)} PDA namespace(s)",
+    )
+    view.para(
+        f"Files: {files_indexed}  ·  Cross-file edges: {len(edges)}  ·  "
+        f"Shared states: {len(shared)}  ·  PDA namespaces: {len(pdas)}  ·  "
+        f"Helper guards propagated: {propagated}",
+        "white",
+        2,
+    )
+
+    if edges:
+        view.write()
+        view.para(f"CROSS-FILE CALL EDGES ({len(edges)})", "blue", 2)
+        for edge in edges:
+            caller_fn = safe(edge.get("caller_fn", "unknown"))
+            caller_file = safe(edge.get("caller_file", ""))
+            caller_line = safe(edge.get("caller_line", ""))
+            callee_fn = safe(edge.get("callee_fn", "unknown"))
+            callee_file = safe(edge.get("callee_file", ""))
+            guards = [safe(x) for x in (edge.get("propagated_guards") or []) if str(x).strip()]
+            caller_loc = f"{caller_file}:{caller_line}" if caller_file and caller_line else caller_file
+            guard_note = f"  [guards: {', '.join(guards)}]" if guards else ""
+            view.para(
+                f"{caller_fn} ({caller_loc})  ->  {callee_fn} ({callee_file}){guard_note}",
+                "green" if guards else "white",
+                4,
+            )
+    else:
+        view.write()
+        view.note("No cross-file helper call edges detected in this workspace.", "gray")
+
+    guarded_helpers = [
+        h for h in helpers
+        if (h.get("guards") or h.get("invokes_cpi") or h.get("checks_pda"))
+    ]
+    if guarded_helpers:
+        view.write()
+        view.para(f"INDEXED HELPER FUNCTIONS & GUARDS ({len(guarded_helpers)})", "blue", 2)
+        for h in guarded_helpers:
+            h_name = safe(h.get("name", "unknown"))
+            h_file = safe(h.get("file", ""))
+            h_line = safe(h.get("line", ""))
+            h_loc = f"{h_file}:{h_line}" if h_file and h_line else h_file
+            tags: List[str] = [safe(x) for x in (h.get("guards") or []) if str(x).strip()]
+            if h.get("invokes_cpi"):
+                tags.append("cpi_verified" if h.get("verifies_cpi_program_id") else "cpi_unverified")
+            if h.get("checks_pda"):
+                tags.append("pda_check")
+            if h.get("checked_math"):
+                tags.append("checked_math")
+            tag_str = ", ".join(tags) if tags else "none"
+            view.para(f"{h_name} ({h_loc})  ·  {tag_str}", "gray", 4)
+
+    if shared:
+        view.write()
+        view.para(f"SHARED STATE ACCOUNTS ({len(shared)})", "blue", 2)
+        for st in shared:
+            st_name = safe(st.get("state", "unknown"))
+            st_file = safe(st.get("file", ""))
+            st_line = safe(st.get("line", ""))
+            st_loc = f"{st_file}:{st_line}" if st_file and st_line else st_file
+            cross_tag = "  [CROSS-FILE]" if st.get("cross_file_access") else ""
+            view.para(f"{st_name} ({st_loc}){cross_tag}", "amber" if st.get("cross_file_access") else "white", 4)
+            writers = [w for w in (st.get("writers") or []) if isinstance(w, dict)]
+            readers = [r for r in (st.get("readers") or []) if isinstance(r, dict)]
+            if writers:
+                w_parts = []
+                for w in writers:
+                    w_name = safe(w.get("instruction", ""))
+                    w_file = safe(w.get("file", ""))
+                    w_guards = [safe(x) for x in (w.get("guards") or []) if str(x).strip()]
+                    g_suffix = f"[{', '.join(w_guards)}]" if w_guards else "[no guards]"
+                    w_parts.append(f"{w_name}@{w_file} {g_suffix}" if w_file else f"{w_name} {g_suffix}")
+                view.para("Writers: " + "; ".join(w_parts), "gray", 6)
+            if readers:
+                r_parts = [
+                    f"{safe(r.get('instruction', ''))}@{safe(r.get('file', ''))}"
+                    if r.get("file")
+                    else safe(r.get("instruction", ""))
+                    for r in readers
+                ]
+                view.para("Readers: " + ", ".join(r_parts), "gray", 6)
+
+    if pdas:
+        view.write()
+        view.para(f"PDA NAMESPACES ({len(pdas)})", "blue", 2)
+        for pda in pdas:
+            acct = safe(pda.get("account_name") or pda.get("account_type") or "pda")
+            ctx = safe(pda.get("instruction") or pda.get("struct") or "")
+            domain = safe(pda.get("domain_tag") or "-")
+            sig = safe(pda.get("seed_signature") or ", ".join(str(x) for x in (pda.get("seeds_raw") or [])) or "-")
+            bump = "bump" if pda.get("has_bump") else "NO BUMP"
+            p_file = safe(pda.get("file", ""))
+            p_line = safe(pda.get("line", ""))
+            p_loc = f"{p_file}:{p_line}" if p_file and p_line else p_file
+            view.para(
+                f"{acct} ({ctx})  ·  domain={domain}  ·  seeds=[{sig}]  ·  {bump}  [{p_loc}]",
+                "white" if pda.get("has_bump") else "amber",
+                4,
+            )
+
+
+def render_terminal_poc(
+    view: View,
+    poc_suite: Dict[str, Any],
+    *,
+    written_paths: Optional[Sequence[Any]] = None,
+) -> None:
+    """Display generated offline Solana exploit PoC harnesses in the terminal."""
+    suite = poc_suite if isinstance(poc_suite, dict) else {}
+    target = safe(suite.get("target") or "unknown")
+    harness = safe(suite.get("harness") or "litesvm")
+    framework = safe(suite.get("framework") or "anchor")
+    digest_short = safe(str(suite.get("audit_digest") or "")[:12])
+    pocs = [p for p in (suite.get("pocs") or []) if isinstance(p, dict)]
+    poc_count = int(suite.get("poc_count", len(pocs)) or len(pocs))
+
+    view.header(
+        f"EXPLOIT POC HARNESSES ({harness.upper()})",
+        f"{target}  /  {poc_count} PoC(s)  ·  {framework}  ·  digest {digest_short or 'n/a'}",
+    )
+    note = safe(suite.get("note") or "")
+    if note:
+        view.para(note, "amber", 2)
+
+    if not pocs:
+        view.write()
+        view.note(
+            "No exploit PoC templates generated for the selected findings/severities. "
+            "Pass --finding LC-001 (or /poc LC-001) to target a specific finding.",
+            "gray",
+        )
+    else:
+        for p in pocs:
+            fid = safe(p.get("finding_id") or "LC-000")
+            rid = safe(p.get("rule_id") or "")
+            sev = safe(str(p.get("severity") or "high").lower())
+            tone = SEV_TONES.get(sev, "amber")
+            fname = safe(p.get("filename") or "")
+            title = safe(p.get("title") or "")
+            handler = safe(p.get("handler") or "")
+            p_file = safe(p.get("file") or "")
+            p_line = safe(p.get("line") or "")
+            loc = f"{p_file}:{p_line}" if p_file and p_line else p_file
+            status = safe(p.get("verification_status") or "generated_unexecuted_template")
+
+            view.write()
+            view.para(f"{fid}  {sev.upper()}  [{rid}]  ·  {fname}", tone, 2)
+            if title:
+                view.para(title, "white", 4)
+            view.para(
+                f"Handler: {handler or 'unknown'}"
+                + (f" ({loc})" if loc else "")
+                + f"  ·  harness: {harness}  ·  {status}",
+                "blue",
+                4,
+            )
+            steps = [safe(s) for s in (p.get("attack_steps") or []) if str(s).strip()]
+            if steps:
+                for idx, step in enumerate(steps, 1):
+                    view.para(f"{idx}. {step}", "gray", 6)
+            assertion = safe(p.get("expected_assertion") or "")
+            if assertion:
+                view.para("Expected assertion: " + assertion, "green", 4)
+
+    if written_paths:
+        paths_clean = [safe(str(p)) for p in written_paths]
+        view.write()
+        view.note(
+            f"Wrote {len(paths_clean)} PoC file(s): " + ", ".join(paths_clean),
+            "green",
+        )

@@ -846,10 +846,242 @@ def _render_verify_section(verify_result: Dict[str, Any], sec_num: str) -> str:
     )
 
 
+def _render_workspace_graph_section(graph: Dict[str, Any], sec_num: str) -> str:
+    files_indexed = int(graph.get("files_indexed", 0) or 0)
+    edges = [e for e in (graph.get("cross_file_edges") or []) if isinstance(e, dict)]
+    shared = [s for s in (graph.get("shared_state_accounts") or []) if isinstance(s, dict)]
+    pdas = [p for p in (graph.get("pda_namespaces") or []) if isinstance(p, dict)]
+    propagated = int(graph.get("helper_checks_propagated", 0) or 0)
+
+    edges_html = ""
+    if edges:
+        e_rows: List[str] = []
+        for edge in edges:
+            caller_fn = str(edge.get("caller_fn") or "")
+            caller_file = str(edge.get("caller_file") or "")
+            caller_line = edge.get("caller_line", "")
+            caller_loc = f"{caller_file}:{caller_line}" if caller_file and caller_line else caller_file
+            callee_fn = str(edge.get("callee_fn") or "")
+            callee_file = str(edge.get("callee_file") or "")
+            guards = edge.get("propagated_guards") or []
+            e_rows.append(
+                "<tr>"
+                f'<td><div class="mono strong">{_e(caller_fn)}</div>'
+                + (f'<div class="sub-loc mono">{_e(caller_loc)}</div>' if caller_loc else "")
+                + "</td>"
+                f'<td><div class="mono strong">{_e(callee_fn)}</div>'
+                + (f'<div class="sub-loc mono">{_e(callee_file)}</div>' if callee_file else "")
+                + "</td>"
+                f'<td>{_render_chips(guards, "none")}</td>'
+                "</tr>"
+            )
+        edges_html = (
+            '<h3 class="subsection-title">Cross-File Call Edges</h3>'
+            '<div class="table-wrap"><table class="data-table">'
+            "<thead><tr><th>Caller</th><th>Callee</th><th>Propagated Helper Guards</th></tr></thead>"
+            f'<tbody>{"".join(e_rows)}</tbody>'
+            "</table></div>"
+        )
+
+    shared_html = ""
+    if shared:
+        s_rows: List[str] = []
+        for st in shared:
+            st_name = str(st.get("state") or "")
+            st_file = str(st.get("file") or "")
+            st_line = st.get("line", "")
+            st_loc = f"{st_file}:{st_line}" if st_file and st_line else st_file
+            writers = [
+                f"{w.get('instruction', '')} ({w.get('file', '')})"
+                if isinstance(w, dict) and w.get("file")
+                else (str(w.get("instruction", "")) if isinstance(w, dict) else str(w))
+                for w in (st.get("writers") or [])
+            ]
+            readers = [
+                f"{r.get('instruction', '')} ({r.get('file', '')})"
+                if isinstance(r, dict) and r.get("file")
+                else (str(r.get("instruction", "")) if isinstance(r, dict) else str(r))
+                for r in (st.get("readers") or [])
+            ]
+            cross_badge = (
+                '<span class="pill pill-priority">Cross-File</span>'
+                if st.get("cross_file_access")
+                else '<span class="chip chip-muted">Single-File</span>'
+            )
+            s_rows.append(
+                "<tr>"
+                f'<td><div class="mono strong">{_e(st_name)}</div>'
+                + (f'<div class="sub-loc mono">{_e(st_loc)}</div>' if st_loc else "")
+                + "</td>"
+                f'<td>{_render_chips(writers, "none")}</td>'
+                f'<td>{_render_chips(readers, "none")}</td>'
+                f"<td>{cross_badge}</td>"
+                "</tr>"
+            )
+        shared_html = (
+            '<h3 class="subsection-title">Shared State Account Matrix</h3>'
+            '<div class="table-wrap"><table class="data-table">'
+            "<thead><tr><th>State Account</th><th>Writers</th><th>Readers</th><th>Scope</th></tr></thead>"
+            f'<tbody>{"".join(s_rows)}</tbody>'
+            "</table></div>"
+        )
+
+    pda_html = ""
+    if pdas:
+        p_rows: List[str] = []
+        for pda in pdas:
+            acct = str(pda.get("account_name") or pda.get("account_type") or "")
+            ctx = str(pda.get("instruction") or pda.get("struct") or "-")
+            domain = str(pda.get("domain_tag") or "-")
+            seed_sig = str(
+                pda.get("seed_signature")
+                or ", ".join(str(x) for x in (pda.get("seeds_raw") or []))
+                or "-"
+            )
+            p_file = str(pda.get("file") or "")
+            p_line = pda.get("line", "")
+            p_loc = f"{p_file}:{p_line}" if p_file and p_line else p_file
+            bump_badge = (
+                '<span class="pill pill-ok">Canonical Bump</span>'
+                if pda.get("has_bump")
+                else '<span class="sev-badge sev-high">NO BUMP</span>'
+            )
+            p_rows.append(
+                "<tr>"
+                f'<td><div class="mono strong">{_e(acct)}</div>'
+                + (f'<div class="sub-loc mono">{_e(p_loc)}</div>' if p_loc else "")
+                + "</td>"
+                f'<td class="mono">{_e(ctx)}</td>'
+                f'<td class="mono">{_e(domain)}</td>'
+                f'<td class="mono">{_e(seed_sig)}</td>'
+                f"<td>{bump_badge}</td>"
+                "</tr>"
+            )
+        pda_html = (
+            '<h3 class="subsection-title">PDA Seed Namespaces</h3>'
+            '<div class="table-wrap"><table class="data-table">'
+            "<thead><tr><th>Account</th><th>Instruction / Struct</th><th>Domain Tag</th><th>Seed Signature</th><th>Bump</th></tr></thead>"
+            f'<tbody>{"".join(p_rows)}</tbody>'
+            "</table></div>"
+        )
+
+    return (
+        '<section id="workspace-graph" class="dossier-section">'
+        '<div class="section-head">'
+        f'<h2><span class="sec-num">{_e(sec_num)}</span> Cross-File Workspace Graph</h2>'
+        '<span class="sec-meta">Inter-procedural helper call edges, shared state writers &amp; PDA seed map</span>'
+        "</div>"
+        '<div class="kpi-grid">'
+        f'<div class="kpi-card"><div class="kpi-val">{files_indexed}</div><div class="kpi-lbl">Files Indexed</div></div>'
+        f'<div class="kpi-card"><div class="kpi-val">{len(edges)}</div><div class="kpi-lbl">Cross-File Edges</div></div>'
+        f'<div class="kpi-card"><div class="kpi-val">{len(shared)}</div><div class="kpi-lbl">Shared States</div></div>'
+        f'<div class="kpi-card"><div class="kpi-val">{len(pdas)}</div><div class="kpi-lbl">PDA Namespaces</div></div>'
+        f'<div class="kpi-card kpi-lean"><div class="kpi-val">{propagated}</div><div class="kpi-lbl">Guards Propagated</div></div>'
+        "</div>"
+        f"{edges_html}"
+        f"{shared_html}"
+        f"{pda_html}"
+        "</section>"
+    )
+
+
+def _render_poc_suite_section(poc_suite: Dict[str, Any], sec_num: str) -> str:
+    pocs = [p for p in (poc_suite.get("pocs") or []) if isinstance(p, dict)]
+    harness = str(poc_suite.get("harness") or "litesvm")
+    framework = str(poc_suite.get("framework") or "anchor")
+    note = str(poc_suite.get("note") or "")
+
+    cards: List[str] = []
+    for p in pocs:
+        fid = str(p.get("finding_id") or "LC-000")
+        rid = str(p.get("rule_id") or "")
+        sev = _sev_class(p.get("severity", "high"))
+        title = str(p.get("title") or "")
+        handler = str(p.get("handler") or "unknown")
+        p_file = str(p.get("file") or "")
+        p_line = p.get("line", "")
+        loc = f"{p_file}:{p_line}" if p_file and p_line else p_file
+        fname = str(p.get("filename") or "")
+        status = str(p.get("verification_status") or "generated_unexecuted_template")
+        assertion = str(p.get("expected_assertion") or "")
+        steps = [str(s) for s in (p.get("attack_steps") or []) if str(s).strip()]
+        rust_code = str(p.get("rust_code") or "")
+
+        steps_html = ""
+        if steps:
+            steps_html = (
+                '<div class="detail-block"><div class="detail-label">Attack Steps</div>'
+                '<ol class="assumption-list">'
+                + "".join(f"<li>{_e(s)}</li>" for s in steps)
+                + "</ol></div>"
+            )
+        assertion_html = (
+            '<div class="detail-block callout-fix"><div class="detail-label">Expected Assertion</div>'
+            f"<p>{_e(assertion)}</p></div>"
+            if assertion
+            else ""
+        )
+        code_html = (
+            '<div class="detail-block"><div class="detail-label">Generated Local-Sandbox Rust PoC</div>'
+            f'<pre class="code-snip"><code>{_e(rust_code)}</code></pre></div>'
+            if rust_code
+            else ""
+        )
+        fid_anchor = _anchor_id("finding", fid)
+        cards.append(
+            f'<details class="poc-card finding-{sev}" open>'
+            '<summary class="finding-summary">'
+            '<div class="finding-summary-left">'
+            f'<span class="sev-badge sev-{sev}">{_e(sev.upper())}</span>'
+            f'<a class="finding-id mono" href="#{_e(fid_anchor)}">{_e(fid)}</a>'
+            f'<span class="finding-title">{_e(title)}</span>'
+            "</div>"
+            '<div class="finding-summary-right">'
+            f'<span class="rule-pill mono">{_e(rid)}</span>'
+            f'<span class="chip mono">{_e(fname)}</span>'
+            '<span class="chevron" aria-hidden="true">▾</span>'
+            "</div>"
+            "</summary>"
+            '<div class="finding-body">'
+            '<div class="finding-meta-row">'
+            f'<span class="meta-tag">Handler: <strong class="mono">{_e(handler)}</strong></span>'
+            + (f'<span class="meta-tag">Location: <strong class="mono">{_e(loc)}</strong></span>' if loc else "")
+            + f'<span class="meta-tag">Harness: <strong class="mono">{_e(harness)}</strong></span>'
+            f'<span class="meta-tag">Status: <strong class="mono">{_e(status)}</strong></span>'
+            "</div>"
+            f"{steps_html}"
+            f"{assertion_html}"
+            f"{code_html}"
+            "</div>"
+            "</details>"
+        )
+
+    note_html = (
+        '<div class="scope-box">'
+        '<div class="scope-title">Offline Local-Sandbox Safety Notice</div>'
+        f"<p>{_e(note)}</p>"
+        "</div>"
+        if note
+        else ""
+    )
+
+    return (
+        '<section id="exploit-pocs" class="dossier-section">'
+        '<div class="section-head">'
+        f'<h2><span class="sec-num">{_e(sec_num)}</span> Exploit PoC Harnesses</h2>'
+        f'<span class="sec-meta mono">{len(pocs)} PoC template(s) · harness {_e(harness)} · {_e(framework)}</span>'
+        "</div>"
+        f"{note_html}"
+        f'<div class="findings-list" style="margin-top:14px">{"".join(cards)}</div>'
+        "</section>"
+    )
+
+
 def render_html_report(
     audit_report: Dict[str, Any],
     fv_proposal: Optional[Dict[str, Any]] = None,
     verify_result: Optional[Dict[str, Any]] = None,
+    poc_suite: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render a self-contained single-file HTML5 Security Audit & Lean 4 Verification Dossier."""
     target = audit_report.get("target") or {}
@@ -1052,6 +1284,16 @@ def render_html_report(
         nav_links.append(("attack-surface", "Attack Surface"))
         sec_idx += 1
 
+    wg = audit_report.get("workspace_graph")
+    if isinstance(wg, dict) and (
+        wg.get("cross_file_edges")
+        or wg.get("shared_state_accounts")
+        or wg.get("pda_namespaces")
+    ):
+        sections.append(_render_workspace_graph_section(wg, f"{sec_idx:02d}"))
+        nav_links.append(("workspace-graph", "Workspace Graph"))
+        sec_idx += 1
+
     matched_exploits = [
         e for e in (audit_report.get("matched_exploits") or []) if isinstance(e, dict)
     ]
@@ -1085,6 +1327,12 @@ def render_html_report(
     if verify_result is not None:
         sections.append(_render_verify_section(verify_result, f"{sec_idx:02d}"))
         nav_links.append(("lean-verification", "Lean 4 Results"))
+        sec_idx += 1
+
+    effective_poc = poc_suite if poc_suite is not None else audit_report.get("poc_suite")
+    if isinstance(effective_poc, dict) and effective_poc.get("pocs"):
+        sections.append(_render_poc_suite_section(effective_poc, f"{sec_idx:02d}"))
+        nav_links.append(("exploit-pocs", f"Exploit PoCs ({len(effective_poc.get('pocs') or [])})"))
         sec_idx += 1
 
     nav_html = "".join(
@@ -1600,7 +1848,7 @@ a:hover {{ text-decoration: underline; }}
 
 /* Finding Cards */
 .findings-list {{ display: flex; flex-direction: column; gap: 12px; }}
-.finding-card {{
+.finding-card, .poc-card {{
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-left: 4px solid var(--border-strong);
@@ -1643,7 +1891,7 @@ a:hover {{ text-decoration: underline; }}
 }}
 .cat-pill {{ font-size: 11px; color: var(--muted); }}
 .chevron {{ color: var(--subtle); font-size: 12px; transition: transform 0.15s ease; }}
-.finding-card:not([open]) .chevron {{ transform: rotate(-90deg); }}
+.finding-card:not([open]) .chevron, .poc-card:not([open]) .chevron {{ transform: rotate(-90deg); }}
 
 .finding-body {{ padding: 14px 18px 18px; border-top: 1px solid var(--border); }}
 .finding-meta-row {{
@@ -1832,7 +2080,7 @@ a:hover {{ text-decoration: underline; }}
 @media print {{
   body {{ background: #ffffff; color: #0f172a; }}
   .toc-nav, .findings-toolbar, .filter-status {{ display: none !important; }}
-  .dossier-header, .dossier-section, .finding-card, .fv-card, .roadmap-card, .subpanel, .dossier-footer {{
+  .dossier-header, .dossier-section, .finding-card, .poc-card, .fv-card, .roadmap-card, .subpanel, .dossier-footer {{
     background: #ffffff !important;
     color: #0f172a !important;
     border-color: #cbd5e1 !important;

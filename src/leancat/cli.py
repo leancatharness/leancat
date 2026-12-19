@@ -47,6 +47,7 @@ from leancat.config import (
 )
 from leancat.html_report import render_html_report
 from leancat.ingest import AuditWorkspace, ingest_target, is_github_url
+from leancat.poc import SUPPORTED_HARNESSES, generate_poc_suite, write_poc_files
 from leancat.propose import (
     build_fv_proposal,
     compute_proposal_digest,
@@ -63,8 +64,10 @@ from leancat.reports import (
     render_terminal_contracts,
     render_terminal_exploits,
     render_terminal_finding_detail,
+    render_terminal_poc,
     render_terminal_proposal,
     render_terminal_verify,
+    render_terminal_workspace_graph,
 )
 from leancat.terminal_ui import View, safe
 from leancat.verdict import render_verdict_axioms, write_verdict_axioms
@@ -403,6 +406,66 @@ def _parse_console_prove_flags(arg: str) -> Dict[str, Any]:
                 f"unrecognized /prove option {tok!r}; try /prove, /prove --only <prefix>, or /prove --repair --only <prefix>"
             )
         idx += 1
+    return opts
+
+
+def _normalize_finding_ids(raw_items: Sequence[str]) -> Optional[List[str]]:
+    """Flatten repeatable/comma-separated finding IDs into an ordered unique list."""
+    seen = set()
+    out: List[str] = []
+    for item in raw_items or ():
+        for part in str(item).split(","):
+            fid = part.strip().upper()
+            if fid and fid not in seen:
+                seen.add(fid)
+                out.append(fid)
+    return out or None
+
+
+def _parse_console_poc_flags(arg: str) -> Dict[str, Any]:
+    tokens = shlex.split(arg) if arg else []
+    opts: Dict[str, Any] = {
+        "finding_ids": [],
+        "harness": "litesvm",
+        "out_dir": None,
+        "force": False,
+        "json": False,
+    }
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--force":
+            opts["force"] = True
+        elif tok == "--json":
+            opts["json"] = True
+        elif tok == "--harness":
+            if idx + 1 >= len(tokens):
+                raise ValueError("--harness requires a value (litesvm, anchor, or program-test)")
+            idx += 1
+            val = tokens[idx].strip().lower()
+            if val not in SUPPORTED_HARNESSES:
+                raise ValueError(
+                    f"unknown harness {val!r}; choose from: {', '.join(SUPPORTED_HARNESSES)}"
+                )
+            opts["harness"] = val
+        elif tok in ("--out", "--out-dir"):
+            if idx + 1 >= len(tokens):
+                raise ValueError(f"{tok} requires a target directory path")
+            idx += 1
+            opts["out_dir"] = Path(tokens[idx]).expanduser()
+        elif tok == "--finding":
+            if idx + 1 >= len(tokens):
+                raise ValueError("--finding requires a finding ID (e.g. LC-001)")
+            idx += 1
+            opts["finding_ids"].append(tokens[idx])
+        elif tok.startswith("-"):
+            raise ValueError(
+                f"unrecognized /poc option {tok!r}; try /poc [LC-001 ...] [--harness litesvm|anchor|program-test] [--out <dir>] [--force]"
+            )
+        else:
+            opts["finding_ids"].append(tok)
+        idx += 1
+    opts["finding_ids"] = _normalize_finding_ids(opts["finding_ids"])
     return opts
 
 
@@ -829,6 +892,18 @@ def console(
             return True
         return False
 
+    def _has_multi_file_graph(report: Dict[str, Any]) -> bool:
+        wg = report.get("workspace_graph")
+        if not isinstance(wg, dict):
+            return False
+        return int(wg.get("files_indexed", 0) or 0) > 1 or bool(wg.get("cross_file_edges"))
+
+    def _has_poc_eligible_findings(report: Dict[str, Any]) -> bool:
+        for f in report.get("findings") or []:
+            if isinstance(f, dict) and not str(f.get("rule_id") or "").upper().startswith("LEAN-"):
+                return True
+        return False
+
     def show_next_steps(stage: str) -> None:
         view.write()
         view.para("WHAT TO DO NEXT", "blue", 2)
@@ -839,6 +914,10 @@ def console(
             if findings:
                 first_id = findings[0]["id"]
                 view.para(f"/finding {first_id:<8} Inspect full root cause, attack scenario & fix", "white", 2)
+            if _has_poc_eligible_findings(audit_report):
+                view.para("/poc              Generate offline Solana exploit PoC templates (--harness litesvm)", "white", 2)
+            if _has_multi_file_graph(audit_report):
+                view.para("/graph            Inspect cross-file call graph, PDA namespaces & shared state", "white", 2)
             if _has_solana_instructions(audit_report):
                 view.para("/surface          Inspect Attack-Surface Privilege Matrix & Readiness", "white", 2)
             inline_contracts = audit_report.get("contracts") or []
@@ -875,13 +954,26 @@ def console(
             view.para("/clear            Start a blank session", "gray", 2)
         elif stage == "finding":
             assert audit_report is not None and fv_proposal is not None
+            poc_hint = " · /poc" if _has_poc_eligible_findings(audit_report) else ""
+            graph_hint = " · /graph" if _has_multi_file_graph(audit_report) else ""
             surf = " · /surface" if _has_solana_instructions(audit_report) else ""
             extra = " · /approve" if fv_proposal.get("candidates") else ""
-            view.para(f"/findings{surf} · /propose{extra} · /export out.html", "gray", 2)
+            view.para(f"/findings{poc_hint}{graph_hint}{surf} · /propose{extra} · /export out.html", "gray", 2)
         elif stage == "surface":
             assert audit_report is not None and fv_proposal is not None
+            graph_hint = " · /graph" if _has_multi_file_graph(audit_report) else ""
             extra = " · /approve" if fv_proposal.get("candidates") else ""
-            view.para(f"/findings · /aeneas · /propose{extra} · /export out.html", "gray", 2)
+            view.para(f"/findings{graph_hint} · /aeneas · /propose{extra} · /export out.html", "gray", 2)
+        elif stage == "graph":
+            assert audit_report is not None and fv_proposal is not None
+            poc_hint = " · /poc" if _has_poc_eligible_findings(audit_report) else ""
+            extra = " · /approve" if fv_proposal.get("candidates") else ""
+            view.para(f"/findings{poc_hint} · /surface · /propose{extra} · /export out.html", "gray", 2)
+        elif stage == "poc":
+            assert audit_report is not None and fv_proposal is not None
+            graph_hint = " · /graph" if _has_multi_file_graph(audit_report) else ""
+            extra = " · /approve" if fv_proposal.get("candidates") else ""
+            view.para(f"/poc --out ./pocs · /findings{graph_hint} · /propose{extra} · /export out.html", "gray", 2)
         elif stage == "aeneas":
             assert audit_report is not None and fv_proposal is not None
             extra = " · /approve" if fv_proposal.get("candidates") else ""
@@ -1064,6 +1156,57 @@ def console(
                     elif verb == "surface":
                         render_terminal_attack_surface(view, audit_report)
                         show_next_steps("surface")
+                    elif verb == "graph":
+                        tokens = shlex.split(arg) if arg else []
+                        as_json = False
+                        for tok in tokens:
+                            if tok == "--json":
+                                as_json = True
+                            else:
+                                raise ValueError(
+                                    f"unrecognized /graph option {tok!r}; try /graph or /graph --json"
+                                )
+                        graph = audit_report.get("workspace_graph")
+                        if not isinstance(graph, dict):
+                            from leancat.analyze.workspace_graph import (
+                                build_workspace_graph,
+                                enrich_ir_with_cross_file_guards,
+                            )
+
+                            g_ir = parse_program_ir(workspace.rust_files, workspace.cargo_manifests)
+                            graph = build_workspace_graph(g_ir, workspace.rust_files)
+                            enrich_ir_with_cross_file_guards(g_ir, graph, workspace.rust_files)
+                        if as_json:
+                            view.write(json.dumps(graph, indent=2))
+                        else:
+                            render_terminal_workspace_graph(
+                                view,
+                                graph,
+                                title=f"WORKSPACE CALL GRAPH · {workspace.name}",
+                            )
+                            show_next_steps("graph")
+                    elif verb == "poc":
+                        popts = _parse_console_poc_flags(arg)
+                        poc_suite = generate_poc_suite(
+                            audit_report,
+                            finding_ids=popts["finding_ids"],
+                            harness=popts["harness"],
+                        )
+                        written: Optional[List[Path]] = None
+                        if popts["out_dir"] is not None:
+                            written = write_poc_files(
+                                poc_suite,
+                                popts["out_dir"],
+                                overwrite=popts["force"],
+                            )
+                        if popts["json"]:
+                            payload = dict(poc_suite)
+                            if written is not None:
+                                payload["written_files"] = [str(p) for p in written]
+                            view.write(json.dumps(payload, indent=2))
+                        else:
+                            render_terminal_poc(view, poc_suite, written_paths=written)
+                            show_next_steps("poc")
                     elif verb == "contracts":
                         tokens = shlex.split(arg) if arg else []
                         as_json = False
@@ -1802,6 +1945,77 @@ def _run_contracts_command(args: argparse.Namespace) -> int:
         ws.cleanup()
 
 
+def _run_graph_command(args: argparse.Namespace) -> int:
+    ws = ingest_target(
+        args.targets,
+        ref=args.ref,
+        spec_paths=args.spec,
+        source_paths=args.source,
+        include_tests=args.include_tests,
+    )
+    try:
+        report, _ir = run_security_audit(ws, allow_model_input=False)
+        graph = report.get("workspace_graph")
+        if not isinstance(graph, dict):
+            graph = {
+                "format": "leancat.workspace-graph.v1",
+                "files_indexed": 0,
+                "multi_file": False,
+                "modules": [],
+                "helper_functions": [],
+                "cross_file_edges": [],
+                "shared_state_accounts": [],
+                "pda_namespaces": [],
+                "helper_checks_propagated": 0,
+            }
+        if args.json:
+            write_json(graph, None)
+        else:
+            render_terminal_workspace_graph(
+                View(),
+                graph,
+                title=f"WORKSPACE CALL GRAPH · {ws.name}",
+            )
+        return 0
+    finally:
+        ws.cleanup()
+
+
+def _run_poc_command(args: argparse.Namespace) -> int:
+    ws = ingest_target(
+        args.targets,
+        ref=args.ref,
+        spec_paths=args.spec,
+        source_paths=args.source,
+        include_tests=args.include_tests,
+    )
+    try:
+        report, _ir = run_security_audit(ws, allow_model_input=False)
+        finding_ids = _normalize_finding_ids(args.finding)
+        poc_suite = generate_poc_suite(
+            report,
+            finding_ids=finding_ids,
+            harness=args.harness,
+        )
+        written: Optional[List[Path]] = None
+        if args.out_dir is not None:
+            written = write_poc_files(
+                poc_suite,
+                args.out_dir,
+                overwrite=bool(args.force),
+            )
+        if args.json:
+            payload = dict(poc_suite)
+            if written is not None:
+                payload["written_files"] = [str(p) for p in written]
+            write_json(payload, None)
+        else:
+            render_terminal_poc(View(), poc_suite, written_paths=written)
+        return 0
+    finally:
+        ws.cleanup()
+
+
 def _run_verify_command(args: argparse.Namespace) -> int:
     ws = ingest_target(
         args.targets,
@@ -1916,6 +2130,61 @@ def build_parser() -> argparse.ArgumentParser:
     contracts_cmd.add_argument("--source", action="append", default=[], help="explicit .rs source file(s)")
     contracts_cmd.add_argument("--include-tests", action="store_true", help="include tests/ and build.rs")
     contracts_cmd.add_argument("--json", action="store_true", help="print parsed contracts as JSON (leancat.contracts.v1)")
+
+    graph_cmd = commands.add_parser(
+        "graph",
+        help="analyze and display the cross-file Solana workspace call graph, shared state, and PDA namespaces",
+    )
+    graph_cmd.add_argument(
+        "targets",
+        nargs="+",
+        help="local folder, Rust file(s), or GitHub repository URL",
+    )
+    graph_cmd.add_argument("--ref", help="optional git branch, tag, or commit for GitHub targets")
+    graph_cmd.add_argument("--spec", action="append", default=[], help="explicit spec file(s)")
+    graph_cmd.add_argument("--source", action="append", default=[], help="explicit .rs source file(s)")
+    graph_cmd.add_argument("--include-tests", action="store_true", help="include tests/ and build.rs")
+    graph_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="print cross-file workspace graph as JSON (leancat.workspace-graph.v1)",
+    )
+
+    poc_cmd = commands.add_parser(
+        "poc",
+        help="generate offline local-sandbox Solana exploit PoC test templates (LiteSVM, Anchor, or program-test)",
+    )
+    poc_cmd.add_argument(
+        "targets",
+        nargs="+",
+        help="local folder, Rust file(s), or GitHub repository URL",
+    )
+    poc_cmd.add_argument("--ref", help="optional git branch, tag, or commit for GitHub targets")
+    poc_cmd.add_argument("--spec", action="append", default=[], help="explicit spec file(s)")
+    poc_cmd.add_argument("--source", action="append", default=[], help="explicit .rs source file(s)")
+    poc_cmd.add_argument("--include-tests", action="store_true", help="include tests/ and build.rs")
+    poc_cmd.add_argument(
+        "--finding",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="ID",
+        help="finding ID(s) to generate PoCs for (space-, comma-separated, or repeatable, e.g. --finding LC-001)",
+    )
+    poc_cmd.add_argument(
+        "--harness",
+        choices=SUPPORTED_HARNESSES,
+        default="litesvm",
+        help="target local Solana test harness (default: litesvm)",
+    )
+    poc_cmd.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="safely write generated .rs PoC templates and README_POCS.md into DIR",
+    )
+    poc_cmd.add_argument("--force", action="store_true", help="overwrite existing PoC files in --out-dir")
+    poc_cmd.add_argument("--json", action="store_true", help="print PoC suite as JSON (leancat.poc.v1)")
 
     # New flagship Solana audit + Lean 4 verification workflow
     audit_cmd = commands.add_parser(
@@ -2196,6 +2465,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_exploits_command(args)
         if args.command == "contracts":
             return _run_contracts_command(args)
+        if args.command == "graph":
+            return _run_graph_command(args)
+        if args.command == "poc":
+            return _run_poc_command(args)
         if args.command == "audit":
             return _run_audit_command(args)
         if args.command == "approve-fv":

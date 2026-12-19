@@ -183,6 +183,23 @@ def render_pr_comment(
         f"- **Target:** {_md_code(target_name)} · **Framework:** {_md_code(framework)}",
         f"- **Gate Policy:** `--fail-on {normalized_fail_on}` · **Audit Digest:** {_md_code(digest_short or 'n/a')}",
         f"- **Readiness:** {_md_code(readiness['grade'])} (**Risk Score:** `{readiness['risk_score']}/100`)",
+    ]
+
+    wg = audit_report.get("workspace_graph")
+    if isinstance(wg, dict):
+        wg_edges = wg.get("cross_file_edges") or []
+        wg_prop = int(wg.get("helper_checks_propagated", 0) or 0)
+        if wg_edges or wg_prop > 0:
+            wg_files = int(wg.get("files_indexed", 0) or 0)
+            wg_shared = wg.get("shared_state_accounts") or []
+            wg_pdas = wg.get("pda_namespaces") or []
+            lines.append(
+                f"- **Cross-File Graph:** **{wg_files}** file(s) · **{len(wg_edges)}** cross-file edge(s) · "
+                f"**{len(wg_shared)}** shared state(s) · **{len(wg_pdas)}** PDA namespace(s) · "
+                f"**{wg_prop}** helper guard(s) propagated"
+            )
+
+    lines.extend([
         "",
         "### Severity Summary",
         "",
@@ -195,7 +212,7 @@ def render_pr_comment(
         f"| {int(by_sev.get('info', 0) or 0)} "
         f"| **{int(summary.get('total_findings', 0) or 0)}** |",
         "",
-    ]
+    ])
 
     _, blocking = should_fail_ci(audit_report, fail_on=normalized_fail_on)
     lines.append(f"### Blocking Findings (`--fail-on {normalized_fail_on}`)")
