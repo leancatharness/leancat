@@ -1,0 +1,163 @@
+name: "LEAN CAT Solana Security & Lean 4 Audit"
+description: "Run LEAN CAT deterministic Solana Rust security audits, SARIF Code Scanning, PR summary comments, and optional Lean 4 proof gates."
+author: "LEAN CAT"
+
+branding:
+  icon: "shield"
+  color: "orange"
+
+inputs:
+  path:
+    description: "Target directory or Rust/Lean source path to audit."
+    required: false
+    default: "."
+  fail-on:
+    description: "Minimum severity threshold that fails CI (critical, high, medium, low, never)."
+    required: false
+    default: "high"
+  out-dir:
+    description: "Output directory for LEAN CAT CI artifacts (SARIF, PR comment, reports, verdict receipt)."
+    required: false
+    default: ".leancat-ci"
+  proposal:
+    description: "Optional path to a leancat.fv-plan.v1 proposal JSON file (requires approval)."
+    required: false
+    default: ""
+  approval:
+    description: "Optional path to a leancat.fv-approval.v1 approval JSON receipt (requires proposal)."
+    required: false
+    default: ""
+  upload-sarif:
+    description: "Upload generated SARIF 2.1.0 report to GitHub Code Scanning (true or false)."
+    required: false
+    default: "true"
+  python-version:
+    description: "Python 3.9+ version to set up for running LEAN CAT."
+    required: false
+    default: "3.11"
+
+outputs:
+  readiness:
+    description: "Audit readiness grade (BLOCK_MAINNET, NEEDS_REMEDIATION, CONDITIONAL_PASS, PASS_STATIC_GATE)."
+    value: ${{ steps.audit.outputs.readiness }}
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 report file."
+    value: ${{ steps.audit.outputs.sarif-file }}
+  pr-comment-file:
+    description: "Path to the generated Markdown PR summary comment file."
+    value: ${{ steps.audit.outputs.pr-comment-file }}
+  verdict-axioms-file:
+    description: "Path to the generated .verdict.axioms trust receipt (empty if Lean 4 verification was not run)."
+    value: ${{ steps.audit.outputs.verdict-axioms-file }}
+  exit-code:
+    description: "Exit code returned by leancat ci (0 = pass, 1 = gate failed, 2 = configuration error)."
+    value: ${{ steps.audit.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run LEAN CAT CI Gate
+      id: audit
+      shell: bash
+      env:
+        LEANCAT_ACTION_PATH: ${{ github.action_path }}
+        LEANCAT_PATH: ${{ inputs.path }}
+        LEANCAT_FAIL_ON: ${{ inputs.fail-on }}
+        LEANCAT_OUT_DIR: ${{ inputs.out-dir }}
+        LEANCAT_PROPOSAL: ${{ inputs.proposal }}
+        LEANCAT_APPROVAL: ${{ inputs.approval }}
+      run: |
+        set -euo pipefail
+
+        mkdir -p "$LEANCAT_OUT_DIR"
+
+        sarif_target="$LEANCAT_OUT_DIR/report.sarif"
+        pr_comment_target="$LEANCAT_OUT_DIR/pr-comment.md"
+        verdict_target="$LEANCAT_OUT_DIR/leancat.verdict.axioms"
+        summary_json="$LEANCAT_OUT_DIR/ci-summary.json"
+
+        cmd=(
+          python3 -m leancat ci "$LEANCAT_PATH"
+          --fail-on "$LEANCAT_FAIL_ON"
+          --out-dir "$LEANCAT_OUT_DIR"
+          --sarif "$sarif_target"
+          --pr-comment "$pr_comment_target"
+          --json
+        )
+
+        if [ -n "$LEANCAT_PROPOSAL" ] || [ -n "$LEANCAT_APPROVAL" ]; then
+          if [ -z "$LEANCAT_PROPOSAL" ] || [ -z "$LEANCAT_APPROVAL" ]; then
+            echo "::error::Both 'proposal' and 'approval' inputs must be provided together." >&2
+            exit 2
+          fi
+          cmd+=(--proposal "$LEANCAT_PROPOSAL" --approval "$LEANCAT_APPROVAL")
+        fi
+
+        set +e
+        PYTHONPATH="$LEANCAT_ACTION_PATH/src${PYTHONPATH:+:$PYTHONPATH}" \
+          "${cmd[@]}" > "$summary_json"
+        rc=$?
+        set -e
+
+        readiness="UNKNOWN"
+        if [ -s "$summary_json" ]; then
+          readiness="$(python3 -c '
+        import json, re, sys
+        with open(sys.argv[1], encoding="utf-8") as fh:
+            data = json.load(fh)
+        grade = str((data.get("readiness") or {}).get("grade") or "UNKNOWN")
+        print(re.sub(r"[\r\n]+", "", grade))
+        ' "$summary_json" 2>/dev/null || echo "UNKNOWN")"
+        fi
+
+        sarif_out=""
+        if [ -f "$sarif_target" ]; then
+          sarif_out="$sarif_target"
+        fi
+
+        pr_comment_out=""
+        if [ -f "$pr_comment_target" ]; then
+          pr_comment_out="$pr_comment_target"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$pr_comment_target" >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+        fi
+
+        verdict_out=""
+        if [ -f "$verdict_target" ]; then
+          verdict_out="$verdict_target"
+        fi
+
+        write_output() {
+          key="$1"
+          val="$(printf '%s' "$2" | tr -d '\r\n')"
+          printf '%s=%s\n' "$key" "$val" >> "$GITHUB_OUTPUT"
+        }
+
+        write_output "readiness" "$readiness"
+        write_output "sarif-file" "$sarif_out"
+        write_output "pr-comment-file" "$pr_comment_out"
+        write_output "verdict-axioms-file" "$verdict_out"
+        write_output "exit-code" "$rc"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && steps.audit.outputs.sarif-file != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.audit.outputs.sarif-file }}
+
+    - name: Enforce LEAN CAT CI Gate Verdict
+      shell: bash
+      env:
+        LEANCAT_EXIT_CODE: ${{ steps.audit.outputs.exit-code }}
+      run: |
+        set -euo pipefail
+        if [ "${LEANCAT_EXIT_CODE:-1}" != "0" ]; then
+          echo "::error::LEAN CAT CI gate failed with exit code ${LEANCAT_EXIT_CODE:-1}." >&2
+          exit "${LEANCAT_EXIT_CODE:-1}"
+        fi

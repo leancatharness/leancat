@@ -1388,6 +1388,9 @@ def verify_proposal(
     max_repair_attempts: int = 3,
     only_theorems: Optional[Sequence[str]] = None,
     verdict_out: Optional[Path] = None,
+    implementation_link: Optional[str] = None,
+    core_crate_sha256: Optional[str] = None,
+    extracted_lean_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run real Lean 4 typechecking and axiom auditing for an approved verification proposal."""
     approved_ids = set(verify_fv_approval(proposal, approval, current_source_hashes))
@@ -1396,6 +1399,33 @@ def verify_proposal(
         [str(p).strip() for p in only_theorems if str(p).strip()]
         if only_theorems is not None
         else []
+    )
+    resolved_core_sha = (
+        str(core_crate_sha256).strip()
+        if core_crate_sha256 is not None and str(core_crate_sha256).strip()
+        else (
+            str(proposal.get("core_crate_sha256")).strip()
+            if proposal.get("core_crate_sha256")
+            else None
+        )
+    )
+    resolved_extracted_sha = (
+        str(extracted_lean_sha256).strip()
+        if extracted_lean_sha256 is not None and str(extracted_lean_sha256).strip()
+        else (
+            str(proposal.get("extracted_lean_sha256")).strip()
+            if proposal.get("extracted_lean_sha256")
+            else None
+        )
+    )
+    explicit_impl_link = (
+        str(implementation_link).strip()
+        if implementation_link is not None and str(implementation_link).strip()
+        else (
+            str(proposal.get("implementation_link")).strip()
+            if proposal.get("implementation_link")
+            else None
+        )
     )
 
     if not use_llm_repair:
@@ -1447,10 +1477,24 @@ def verify_proposal(
                     "axioms": used_axioms,
                 })
 
+            resolved_impl_link = explicit_impl_link or "abstract_model_synthesized_from_ir"
+            not_claimed = (
+                [
+                    "charon_aeneas_mir_to_lean_translator_soundness",
+                    "solana_sbpf_and_anchor_wrapper_verification",
+                    "on_chain_deployment_certification",
+                ]
+                if resolved_impl_link == "aeneas_extracted_rust_implementation"
+                else [
+                    "compiler_verified_rust_to_lean_equivalence",
+                    "solana_bpf_runtime_verification",
+                    "on_chain_deployment_certification",
+                ]
+            )
             out_result: Dict[str, Any] = {
                 "format": "leancat.verify-result.v1",
                 "scope": "abstract_model_verified_in_lean4",
-                "implementation_link": "abstract_model_synthesized_from_ir",
+                "implementation_link": resolved_impl_link,
                 "proposal_sha256": proposal["proposal_sha256"],
                 "audit_sha256": proposal["audit_sha256"],
                 "source_sha256": current_source_hashes,
@@ -1458,12 +1502,12 @@ def verify_proposal(
                 "lean_model_sha256": lean_sha,
                 "lean_model_path": str(lean_out) if lean_out else None,
                 "results": results,
-                "not_claimed": [
-                    "compiler_verified_rust_to_lean_equivalence",
-                    "solana_bpf_runtime_verification",
-                    "on_chain_deployment_certification",
-                ],
+                "not_claimed": not_claimed,
             }
+            if resolved_core_sha:
+                out_result["core_crate_sha256"] = resolved_core_sha
+            if resolved_extracted_sha:
+                out_result["extracted_lean_sha256"] = resolved_extracted_sha
             return _attach_verdict_receipt(out_result, proposal, verdict_out=verdict_out)
         finally:
             if tmp_dir and tmp_dir.exists():
@@ -1650,14 +1694,29 @@ def verify_proposal(
         lean_out.parent.mkdir(parents=True, exist_ok=True)
         lean_out.write_text(final_lean, encoding="utf-8")
 
+    default_repair_link = (
+        "abstract_model_with_llm_proof_repair"
+        if repair_runs
+        else "abstract_model_synthesized_from_ir"
+    )
+    resolved_repair_link = explicit_impl_link or default_repair_link
+    repair_not_claimed = (
+        [
+            "charon_aeneas_mir_to_lean_translator_soundness",
+            "solana_sbpf_and_anchor_wrapper_verification",
+            "on_chain_deployment_certification",
+        ]
+        if resolved_repair_link == "aeneas_extracted_rust_implementation"
+        else [
+            "compiler_verified_rust_to_lean_equivalence",
+            "solana_bpf_runtime_verification",
+            "on_chain_deployment_certification",
+        ]
+    )
     out_repair_result: Dict[str, Any] = {
         "format": "leancat.verify-result.v1",
         "scope": "abstract_model_verified_in_lean4",
-        "implementation_link": (
-            "abstract_model_with_llm_proof_repair"
-            if repair_runs
-            else "abstract_model_synthesized_from_ir"
-        ),
+        "implementation_link": resolved_repair_link,
         "proposal_sha256": proposal["proposal_sha256"],
         "audit_sha256": proposal["audit_sha256"],
         "source_sha256": current_source_hashes,
@@ -1673,12 +1732,12 @@ def verify_proposal(
             "max_attempts": max_repair_attempts,
             "runs": repair_runs,
         },
-        "not_claimed": [
-            "compiler_verified_rust_to_lean_equivalence",
-            "solana_bpf_runtime_verification",
-            "on_chain_deployment_certification",
-        ],
+        "not_claimed": repair_not_claimed,
     }
+    if resolved_core_sha:
+        out_repair_result["core_crate_sha256"] = resolved_core_sha
+    if resolved_extracted_sha:
+        out_repair_result["extracted_lean_sha256"] = resolved_extracted_sha
     return _attach_verdict_receipt(out_repair_result, proposal, verdict_out=verdict_out)
 
 

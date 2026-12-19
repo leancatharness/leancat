@@ -5,14 +5,46 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "leancat"
 version = "0.2.0"
-description = "LEAN CAT — Solana Rust security audit & Lean 4 formal verification CLI agent"
+description = "LEAN CAT — Solana Rust security audit, Aeneas implementation proof bridge & Lean 4 formal verification CLI harness"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.9"
 dependencies = []
+keywords = [
+    "solana",
+    "anchor",
+    "pinocchio",
+    "rust",
+    "lean4",
+    "aeneas",
+    "formal-verification",
+    "security",
+    "static-analysis",
+    "smart-contracts",
+    "audit",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 
 [project.urls]
 Homepage = "https://github.com/leancatharness/leancat"
 Repository = "https://github.com/leancatharness/leancat"
+Issues = "https://github.com/leancatharness/leancat/issues"
 
 [project.scripts]
 leancat = "leancat.cli:main"

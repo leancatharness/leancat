@@ -301,7 +301,7 @@ class WorkspaceGraphAndPocTests(unittest.TestCase):
 
         baseline_dirs = sorted(
             d for d in SOLANA_EVALS.iterdir()
-            if d.is_dir() and d.name not in ("postmortems", "contracts", "multifile")
+            if d.is_dir() and d.name not in ("postmortems", "contracts", "multifile", "aeneas-impl-verified")
         )
         self.assertEqual(len(baseline_dirs), 29)
         cross_rules = {"SOL-042", "SOL-043", "SOL-044", "SOL-045"}

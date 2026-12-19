@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from leancat.analyze.rust_parser import parse_program_ir
 from leancat.audit import run_security_audit
+from leancat.bench import BENCH_SUITES, run_benchmark_suite, write_benchmark_report
 from leancat.ci import FAIL_ON_CHOICES, run_ci_gate, write_github_workflow
 from leancat.common import (
     MAX_REVIEW_BYTES,
@@ -61,6 +62,7 @@ from leancat.reports import (
     render_terminal_aeneas,
     render_terminal_attack_surface,
     render_terminal_audit,
+    render_terminal_bench,
     render_terminal_contracts,
     render_terminal_exploits,
     render_terminal_finding_detail,
@@ -467,6 +469,159 @@ def _parse_console_poc_flags(arg: str) -> Dict[str, Any]:
         idx += 1
     opts["finding_ids"] = _normalize_finding_ids(opts["finding_ids"])
     return opts
+
+
+def _resolve_bench_repo_root(base_root: Optional[Path] = None) -> Path:
+    candidates: List[Path] = []
+    if base_root is not None:
+        candidates.append(Path(base_root))
+    candidates.append(ROOT)
+    candidates.append(Path.cwd())
+    for cand in candidates:
+        if (cand / "evals" / "solana").is_dir():
+            return cand
+    raise ValueError(
+        "benchmark suite requires repository evals/solana assets "
+        "(run from a LEAN CAT source checkout)"
+    )
+
+
+def _normalize_bench_suites(raw_items: Sequence[str]) -> Optional[List[str]]:
+    seen = set()
+    out: List[str] = []
+    for item in raw_items or ():
+        for part in str(item).split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name not in BENCH_SUITES:
+                raise ValueError(
+                    f"unknown benchmark suite {part!r}; choose from: {', '.join(BENCH_SUITES)}"
+                )
+            if name not in seen:
+                seen.add(name)
+                out.append(name)
+    return out or None
+
+
+def _parse_console_bench_flags(arg: str) -> Dict[str, Any]:
+    tokens = shlex.split(arg) if arg else []
+    opts: Dict[str, Any] = {
+        "suites": [],
+        "verify_lean": False,
+        "provider": None,
+        "model": None,
+        "out": None,
+        "force": False,
+        "json": False,
+    }
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--json":
+            opts["json"] = True
+        elif tok == "--verify-lean":
+            opts["verify_lean"] = True
+        elif tok == "--force":
+            opts["force"] = True
+        elif tok == "--suite":
+            if idx + 1 >= len(tokens):
+                raise ValueError(
+                    f"--suite requires a suite name ({', '.join(BENCH_SUITES)})"
+                )
+            idx += 1
+            opts["suites"].append(tokens[idx])
+        elif tok in ("--provider", "--model"):
+            if idx + 1 >= len(tokens):
+                raise ValueError(f"{tok} requires a value")
+            idx += 1
+            key = tok[2:]
+            val = tokens[idx]
+            if key == "provider" and val not in AUDIT_PROVIDER_CHOICES:
+                raise ValueError(
+                    f"unknown provider {val!r}; choose from: {', '.join(AUDIT_PROVIDER_CHOICES)}"
+                )
+            opts[key] = val
+        elif tok == "--out":
+            if idx + 1 >= len(tokens):
+                raise ValueError("--out requires a target .md or .json path")
+            idx += 1
+            opts["out"] = Path(tokens[idx]).expanduser()
+        elif tok.startswith("-"):
+            raise ValueError(
+                f"unrecognized /bench option {tok!r}; try /bench [--suite baseline|postmortems|contracts|multifile] [--verify-lean] [--json]"
+            )
+        else:
+            opts["suites"].append(tok)
+        idx += 1
+    opts["suites"] = _normalize_bench_suites(opts["suites"])
+    return opts
+
+
+def _parse_console_aeneas_flags(arg: str) -> Dict[str, Any]:
+    tokens = shlex.split(arg) if arg else []
+    opts: Dict[str, Any] = {
+        "verify_impl": False,
+        "extracted_lean_dir": None,
+        "verdict_out": None,
+        "force": False,
+        "json": False,
+    }
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--verify-impl":
+            opts["verify_impl"] = True
+        elif tok == "--force":
+            opts["force"] = True
+        elif tok == "--json":
+            opts["json"] = True
+        elif tok == "--extracted-lean-dir":
+            if idx + 1 >= len(tokens):
+                raise ValueError("--extracted-lean-dir requires a directory path")
+            idx += 1
+            opts["extracted_lean_dir"] = Path(tokens[idx]).expanduser()
+        elif tok == "--verdict-out":
+            if idx + 1 >= len(tokens):
+                raise ValueError("--verdict-out requires a file path")
+            idx += 1
+            opts["verdict_out"] = Path(tokens[idx]).expanduser()
+        else:
+            raise ValueError(
+                f"unrecognized /aeneas option {tok!r}; try /aeneas [--verify-impl] [--extracted-lean-dir <dir>] [--verdict-out <path>] [--force] [--json]"
+            )
+        idx += 1
+    return opts
+
+
+def _handle_console_bench(
+    view: View,
+    arg: str,
+    *,
+    base_root: Optional[Path] = None,
+) -> None:
+    bopts = _parse_console_bench_flags(arg)
+    repo_root = _resolve_bench_repo_root(base_root)
+    if not bopts["json"]:
+        suites_note = ", ".join(bopts["suites"]) if bopts["suites"] else "all suites"
+        lean_note = " + live Lean 4" if bopts["verify_lean"] else ""
+        view.note(f"Running Solana security benchmark ({suites_note}{lean_note})…", "blue")
+    result = run_benchmark_suite(
+        repo_root,
+        suites=bopts["suites"],
+        verify_lean=bool(bopts["verify_lean"]),
+        provider=bopts["provider"],
+        model=bopts["model"],
+    )
+    if bopts["out"] is not None:
+        write_benchmark_report(result, bopts["out"], overwrite=bool(bopts["force"]))
+    if bopts["json"]:
+        view.write(json.dumps(result, indent=2))
+    else:
+        render_terminal_bench(view, result)
+        if bopts["out"] is not None:
+            view.write()
+            view.note(f"Wrote benchmark report to {bopts['out']}", "green")
 
 
 def _collect_workspace_contracts(workspace: AuditWorkspace) -> List[Dict[str, Any]]:
@@ -1058,6 +1213,9 @@ def console(
                         audit_report=audit_report if mode == "solana" else None,
                     )
                     continue
+                if verb == "bench":
+                    _handle_console_bench(view, arg, base_root=base_root)
+                    continue
                 if verb in {"clear", "new"}:
                     if workspace is not None:
                         workspace.cleanup()
@@ -1241,15 +1399,61 @@ def console(
                                 title=f"INLINE @LEANCAT CONTRACTS · {workspace.name}",
                             )
                     elif verb == "aeneas":
-                        from leancat.aeneas import analyze_aeneas_readiness, detect_aeneas_toolchain
+                        from leancat.aeneas import (
+                            analyze_aeneas_readiness,
+                            detect_aeneas_toolchain,
+                            verify_aeneas_implementation,
+                        )
 
+                        aopts = _parse_console_aeneas_flags(arg)
                         readiness = audit_report.get("aeneas_readiness")
                         if not isinstance(readiness, dict):
                             readiness = analyze_aeneas_readiness(
                                 parse_program_ir(workspace.rust_files, workspace.cargo_manifests)
                             )
-                        render_terminal_aeneas(view, readiness, detect_aeneas_toolchain())
-                        show_next_steps("aeneas")
+                        toolchain = detect_aeneas_toolchain()
+                        impl_verify: Optional[Dict[str, Any]] = None
+                        if (
+                            aopts["verify_impl"]
+                            or aopts["extracted_lean_dir"] is not None
+                            or aopts["verdict_out"] is not None
+                        ):
+                            if not aopts["json"]:
+                                view.note(
+                                    f"Verifying Aeneas Rust-to-Lean 4 implementation proofs for {workspace.name}…",
+                                    "blue",
+                                )
+                            impl_verify = verify_aeneas_implementation(
+                                workspace.root,
+                                extracted_lean_dir=aopts["extracted_lean_dir"],
+                                verdict_out=aopts["verdict_out"],
+                                overwrite=bool(aopts["force"]),
+                            )
+                        if aopts["json"]:
+                            view.write(
+                                json.dumps(
+                                    {
+                                        "format": "leancat.aeneas.v1",
+                                        "target": {
+                                            "name": workspace.name,
+                                            "origin": workspace.origin,
+                                            "source_kind": workspace.source_kind,
+                                        },
+                                        "toolchain": toolchain,
+                                        "readiness": readiness,
+                                        "implementation_verification": impl_verify,
+                                    },
+                                    indent=2,
+                                )
+                            )
+                        else:
+                            render_terminal_aeneas(
+                                view,
+                                readiness,
+                                toolchain,
+                                impl_verification=impl_verify,
+                            )
+                            show_next_steps("aeneas")
                     elif verb == "finding":
                         fid = arg.upper()
                         matched = [f for f in audit_report["findings"] if f["id"] == fid]
@@ -1837,12 +2041,36 @@ def _run_ci_command(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _run_bench_command(args: argparse.Namespace) -> int:
+    suites = _normalize_bench_suites(args.suite)
+    repo_root = _resolve_bench_repo_root()
+    result = run_benchmark_suite(
+        repo_root,
+        suites=suites,
+        verify_lean=bool(args.verify_lean),
+        provider=args.provider,
+        model=args.model,
+    )
+    if args.out is not None:
+        write_benchmark_report(result, args.out, overwrite=bool(args.force))
+    if args.json:
+        write_json(result, None)
+    else:
+        view = View()
+        render_terminal_bench(view, result)
+        if args.out is not None:
+            view.write()
+            view.note(f"Wrote benchmark report to {args.out}", "green")
+    return 0
+
+
 def _run_aeneas_command(args: argparse.Namespace) -> int:
     from leancat.aeneas import (
         analyze_aeneas_readiness,
         detect_aeneas_toolchain,
         export_aeneas_crate,
         run_aeneas_extraction,
+        verify_aeneas_implementation,
     )
 
     ws = ingest_target(
@@ -1859,6 +2087,7 @@ def _run_aeneas_command(args: argparse.Namespace) -> int:
 
         export_result: Optional[Dict[str, Any]] = None
         extract_result: Optional[Dict[str, Any]] = None
+        impl_verify_result: Optional[Dict[str, Any]] = None
 
         if args.export_crate is not None:
             export_result = export_aeneas_crate(ir, args.export_crate, crate_name=args.crate_name)
@@ -1872,6 +2101,24 @@ def _run_aeneas_command(args: argparse.Namespace) -> int:
                     export_result = export_aeneas_crate(ir, tmp_crate, crate_name=args.crate_name)
                     extract_result = run_aeneas_extraction(tmp_crate, args.extract_lean)
 
+        if args.verify_impl or args.extracted_lean_dir is not None or args.verdict_out is not None:
+            target_path = (
+                Path(args.targets[0])
+                if len(args.targets) == 1 and not is_github_url(args.targets[0])
+                else ws.root
+            )
+            eff_extracted_dir = (
+                args.extracted_lean_dir
+                if args.extracted_lean_dir is not None
+                else (args.extract_lean if extract_result is not None else None)
+            )
+            impl_verify_result = verify_aeneas_implementation(
+                target_path,
+                extracted_lean_dir=eff_extracted_dir,
+                verdict_out=args.verdict_out,
+                overwrite=bool(args.force),
+            )
+
         payload: Dict[str, Any] = {
             "format": "leancat.aeneas.v1",
             "target": {
@@ -1883,12 +2130,18 @@ def _run_aeneas_command(args: argparse.Namespace) -> int:
             "readiness": readiness,
             "export": export_result,
             "extraction": extract_result,
+            "implementation_verification": impl_verify_result,
         }
         if args.json:
             write_json(payload, None)
         else:
             view = View()
-            render_terminal_aeneas(view, readiness, toolchain)
+            render_terminal_aeneas(
+                view,
+                readiness,
+                toolchain,
+                impl_verification=impl_verify_result,
+            )
             if export_result is not None and args.export_crate is not None:
                 fn_cnt = len(export_result.get("exported_functions") or [])
                 view.write()
@@ -2370,10 +2623,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ci_cmd.add_argument("--json", action="store_true", help="print CI gate summary as JSON")
 
-    # Aeneas Rust-to-Lean 4 extraction bridge
+    # Aeneas Rust-to-Lean 4 extraction bridge & implementation proofs
     aeneas_cmd = commands.add_parser(
         "aeneas",
-        help="analyze Aeneas Rust-to-Lean 4 readiness, export a pure-Rust crate, or run Charon + Aeneas extraction",
+        help="analyze Aeneas Rust-to-Lean 4 readiness, export a pure-Rust crate, extract Lean 4, or verify implementation proofs",
     )
     aeneas_cmd.add_argument(
         "targets",
@@ -2401,7 +2654,78 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="run charon + aeneas Lean 4 extraction into DIR (uses --export-crate or a temporary crate)",
     )
-    aeneas_cmd.add_argument("--json", action="store_true", help="print Aeneas readiness / export / extraction report as JSON")
+    aeneas_cmd.add_argument(
+        "--verify-impl",
+        action="store_true",
+        help="verify inline /// @leancat contracts directly against Aeneas-extracted Lean 4 definitions",
+    )
+    aeneas_cmd.add_argument(
+        "--extracted-lean-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="directory of pre-extracted Aeneas .lean files for --verify-impl",
+    )
+    aeneas_cmd.add_argument(
+        "--verdict-out",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="write symlink-safe .verdict.axioms receipt for --verify-impl",
+    )
+    aeneas_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing --verdict-out file",
+    )
+    aeneas_cmd.add_argument("--json", action="store_true", help="print Aeneas readiness / export / extraction / implementation-proof report as JSON")
+
+    # Solana Security & Lean 4 Benchmark Harness
+    bench_cmd = commands.add_parser(
+        "bench",
+        help="run the Solana security & Lean 4 benchmark suite (recall, precision, F1, FPR, latency)",
+    )
+    bench_cmd.add_argument(
+        "--suite",
+        action="extend",
+        nargs="+",
+        default=[],
+        metavar="SUITE",
+        help=f"benchmark suite(s) to run: {', '.join(BENCH_SUITES)} (repeatable, space- or comma-separated; default: all)",
+    )
+    bench_cmd.add_argument(
+        "--verify-lean",
+        action="store_true",
+        help="also run live Lean 4 proof checks on synthesizable benchmark cases",
+    )
+    bench_cmd.add_argument(
+        "--provider",
+        default=None,
+        choices=AUDIT_PROVIDER_CHOICES,
+        help="optional BYOK LLM provider to benchmark semantic auditing",
+    )
+    bench_cmd.add_argument(
+        "--model",
+        default=None,
+        help="optional explicit model ID when benchmarking a BYOK provider",
+    )
+    bench_cmd.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="write symlink-safe benchmark report (.md or .json) to FILE",
+    )
+    bench_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing --out benchmark report file",
+    )
+    bench_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="print benchmark report as JSON (leancat.bench.v1)",
+    )
 
     # Interactive console
     ui = commands.add_parser("console", help="open the interactive LEAN CAT terminal")
@@ -2479,6 +2803,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_ci_command(args)
         if args.command == "aeneas":
             return _run_aeneas_command(args)
+        if args.command == "bench":
+            return _run_bench_command(args)
         if args.command == "demo-check":
             demo_script = ROOT / "scripts/check-demo.sh"
             if not demo_script.is_file():

@@ -60,6 +60,9 @@ def classify_verdict(verify_result: Dict[str, Any]) -> str:
     """Classify a Lean 4 verification result into VERIFIED_NO_SORRY, COUNTEREXAMPLE_PROVED, or FAILED."""
     if not isinstance(verify_result, dict):
         return "FAILED"
+    top_status = str(verify_result.get("status", "")).strip().lower()
+    if top_status in {"failed", "refinement_drift_detected", "toolchain_unavailable", "error"}:
+        return "FAILED"
     raw_results = verify_result.get("results")
     if not isinstance(raw_results, list) or not raw_results:
         return "FAILED"
@@ -114,6 +117,10 @@ def render_verdict_axioms(
     lean_model_sha = _sanitize_line(vr.get("lean_model_sha256"), "none")
     lean_toolchain = _sanitize_line(vr.get("lean_toolchain"), "unknown")
     implementation_link = _sanitize_line(vr.get("implementation_link"), "unknown")
+    core_crate_sha = _sanitize_line(vr.get("core_crate_sha256") or prop.get("core_crate_sha256"))
+    extracted_lean_sha = _sanitize_line(
+        vr.get("extracted_lean_sha256") or prop.get("extracted_lean_sha256")
+    )
 
     source_hashes_raw = (
         vr.get("source_sha256")
@@ -122,12 +129,15 @@ def render_verdict_axioms(
         or {}
     )
     source_hashes: Dict[str, str] = {}
+    source_bundle_sha = ""
     if isinstance(source_hashes_raw, dict):
         for k, v in sorted(source_hashes_raw.items(), key=lambda kv: str(kv[0])):
             sk = _sanitize_line(k)
             sv = _sanitize_line(v)
             if sk and sv:
                 source_hashes[sk] = sv
+    elif isinstance(source_hashes_raw, str):
+        source_bundle_sha = _sanitize_line(source_hashes_raw)
 
     lines: List[str] = [
         f"FORMAT: {VERDICT_FORMAT}",
@@ -137,11 +147,17 @@ def render_verdict_axioms(
         f"lean_model_sha256: {lean_model_sha}",
         f"lean_toolchain: {lean_toolchain}",
         f"implementation_link: {implementation_link}",
-        "source_sha256:",
     ]
+    if core_crate_sha:
+        lines.append(f"CORE_CRATE_SHA256: {core_crate_sha}")
+    if extracted_lean_sha:
+        lines.append(f"EXTRACTED_LEAN_SHA256: {extracted_lean_sha}")
+    lines.append("source_sha256:")
     if source_hashes:
         for fname, sha in source_hashes.items():
             lines.append(f"  {fname}: {sha}")
+    elif source_bundle_sha:
+        lines.append(f"  bundle: {source_bundle_sha}")
     else:
         lines.append("  (none)")
 
@@ -191,14 +207,39 @@ def render_verdict_axioms(
             seen_boundary.add(cleaned)
             boundary_items.append(cleaned)
 
-    _add_boundary(
-        f"Implementation linkage: {implementation_link} "
-        "(Lean kernel checks the verified Lean 4 model; Rust-to-Lean correspondence is external unless compiler-extracted)."
-    )
-    _add_boundary(
-        "Solana/Anchor runtime: Anchor account deserialization, Signer signature checks, PDA derivation, "
-        "and sBPF runtime semantics are assumed external to the Lean 4 kernel."
-    )
+    if implementation_link == "aeneas_extracted_rust_implementation":
+        _add_boundary(
+            f"Implementation linkage: {implementation_link} "
+            "(Lean 4 kernel verifies theorems directly against Aeneas-extracted Rust core definitions; "
+            "Charon/Aeneas MIR-to-Lean translation soundness is assumed external to the Lean 4 kernel)."
+        )
+        _add_boundary(
+            "Solana sBPF/Anchor runtime wrapper: thin Anchor/Solana account deserialization, "
+            "Signer signature checks, PDA derivation, and sBPF runtime semantics outside the pure-Rust core "
+            "are assumed external to the Lean 4 kernel."
+        )
+    elif implementation_link == "refinement_drift_detected":
+        _add_boundary(
+            f"Implementation linkage: {implementation_link} "
+            "(Refinement drift or forbidden Lean markers detected between pure-Rust core and extracted Lean 4 definitions; verification rejected)."
+        )
+        refinement = vr.get("refinement")
+        if isinstance(refinement, dict):
+            for reason in refinement.get("drift_reasons") or []:
+                _add_boundary(f"Refinement drift: {reason}")
+        _add_boundary(
+            "Solana/Anchor runtime: Anchor account deserialization, Signer signature checks, PDA derivation, "
+            "and sBPF runtime semantics are assumed external to the Lean 4 kernel."
+        )
+    else:
+        _add_boundary(
+            f"Implementation linkage: {implementation_link} "
+            "(Lean kernel checks the verified Lean 4 model; Rust-to-Lean correspondence is external unless compiler-extracted)."
+        )
+        _add_boundary(
+            "Solana/Anchor runtime: Anchor account deserialization, Signer signature checks, PDA derivation, "
+            "and sBPF runtime semantics are assumed external to the Lean 4 kernel."
+        )
 
     if observed_custom_axioms:
         _add_boundary(
@@ -275,11 +316,18 @@ def render_verdict_axioms(
             if cleaned and cleaned not in not_claimed_items:
                 not_claimed_items.append(cleaned)
     if not not_claimed_items:
-        not_claimed_items = [
-            "compiler_verified_rust_to_lean_equivalence",
-            "solana_bpf_runtime_verification",
-            "on_chain_deployment_certification",
-        ]
+        if implementation_link == "aeneas_extracted_rust_implementation":
+            not_claimed_items = [
+                "charon_aeneas_mir_to_lean_translator_soundness",
+                "solana_sbpf_and_anchor_wrapper_verification",
+                "on_chain_deployment_certification",
+            ]
+        else:
+            not_claimed_items = [
+                "compiler_verified_rust_to_lean_equivalence",
+                "solana_bpf_runtime_verification",
+                "on_chain_deployment_certification",
+            ]
     for item in not_claimed_items:
         lines.append(f"- {item}")
 

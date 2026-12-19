@@ -6,12 +6,31 @@ LEAN CAT is a model-agnostic BYOK Solana Rust & Lean 4 cybersecurity audit and f
 2. **Cross-File Workspace Graph & Inter-Procedural Analysis (`leancat graph` / `/graph`)** — indexes multi-file Rust workspaces (`mod` declarations, `use` imports, helper functions, cross-file call edges, shared state account writers/readers, and PDA seed namespaces), propagates validated signer/owner/authority/pause checks across helper boundaries to eliminate false positives on well-structured protocols, and runs 4 cross-file detectors (`SOL-042`–`SOL-045`).
 3. **Offline Exploit PoC Generator (`leancat poc` / `/poc`)** — deterministically synthesizes local-sandbox Rust exploit test templates targeting **LiteSVM** (`litesvm`), **Anchor** (`anchor`), or **solana-program-test** (`program-test`) for audited Solana and contract findings, complete with attack steps, concrete assertions, offline safety banner, and symlink-safe file export (`--out-dir`).
 4. **Solana Exploit Brain (`leancat exploits` & Dynamic Playbook Retrieval)** — built-in library of 12 historic Solana exploit & Sealevel attack playbooks (`Wormhole`, `Cashio`, `Crema`, `Nirvana`, `Mango`, `Jet`, CPI return-data, PDA seed collisions, instructions introspection, Token-2022 extensions, zero-copy `AccountLoader`, unbounded `Vec` CU exhaustion) paired with 10 deterministic post-mortem detectors (`SOL-032`–`SOL-041`) and dynamic attack-surface retrieval that injects targeted audit checklists into Specialist BYOK auditors and false-positive guardrails into the Adversarial Skeptic.
-5. **Aeneas Rust-to-Lean 4 Extraction Bridge (`leancat aeneas`)** — classifies every Rust function as Aeneas `ready`, `refactorable` (with functional-core refactor hints), or `incompatible`, exports a standalone zero-dependency compilable pure-Rust crate (`--export-crate`), and drives `charon` + `aeneas -backend lean` (`--extract-lean`) with SHA-256 hashing of extracted `.lean` files.
-6. **GitHub Actions CI Gate (`leancat ci`)** — blocks PRs on configurable severity thresholds (`--fail-on critical|high|medium|low|never`) or drifted/failing Lean 4 proofs, generates XSS-safe Pull Request comments (`pr-comment.md`) with Cross-File Graph coverage and Verdict Receipt status, emits `<out-dir>/leancat.verdict.axioms` when Lean 4 verification runs, writes SARIF 2.1.0 for GitHub Code Scanning (`report.sarif`), and scaffolds minimal-permission workflows (`--init-workflow`).
-7. **Model-Agnostic BYOK Agentic Harness** — bring your own API key for **Google Gemini**, **Anthropic Claude**, **OpenAI**, **OpenRouter**, **Ollama** (local), or **Codex CLI**. Run multi-pass specialist audits with an **Adversarial Skeptic** cross-model critic (`--provider anthropic --skeptic-provider google`) and a sandboxed read-only **agentic tool-use investigation loop** (`--agentic`).
-8. **Inline Rust Contracts (`leancat contracts`), `.verdict.axioms` Trust Receipts & Per-Goal Lean 4 Proof-Repair** — write inline `/// @leancat requires { ... }`, `/// @leancat ensures { ... }`, `/// @leancat invariant { ... }`, and `/// @leancat total` doc-comment contracts directly on Solana Rust handlers and `#[account]` structs; separate mechanical Rust/Anchor patches from high-ROI mathematical invariants; require a SHA-256 human approval receipt before proving; run `lean -DwarningAsError=true` with `#print axioms` hygiene (forbidding `sorryAx` and custom axioms); emit deterministic `.verdict.axioms` trust receipts (`--verdict-out` / `/verdict`); and run targeted per-goal LLM-assisted proof repair (`--repair --only <prefix>`) with structured Lean 4 `unsolved goals` feedback and cryptographically locked theorem statements.
+5. **Aeneas Rust-to-Lean 4 Extraction & Implementation Proofs (`leancat aeneas --verify-impl`)** — classifies every Rust function as Aeneas `ready`, `refactorable` (with functional-core refactor hints), or `incompatible`, exports a standalone zero-dependency compilable pure-Rust crate (`--export-crate`), drives `charon` + `aeneas -backend lean` (`--extract-lean`), checks structural refinement alignment (detecting missing functions, signature drift, or forbidden Lean escapes), and verifies inline `/// @leancat` contracts directly against Aeneas-extracted Lean 4 definitions (`IMPLEMENTATION_LINK: aeneas_extracted_rust_implementation`).
+6. **Reusable GitHub Action (`action.yml`) & CI Gate (`leancat ci`)** — drop-in composite GitHub Action (`leancatharness/leancat@main`) and `leancat ci` gate that block PRs on configurable severity thresholds (`--fail-on critical|high|medium|low|never`) or drifted/failing Lean 4 proofs, generate XSS-safe Pull Request comments (`pr-comment.md`), emit `<out-dir>/leancat.verdict.axioms`, upload SARIF 2.1.0 to GitHub Code Scanning, and scaffold minimal-permission workflows (`--init-workflow`).
+7. **Solana Security & Lean 4 Benchmark Harness (`leancat bench` / `/bench`)** — reproducible evaluation harness across 60 paired vulnerable/safe Solana programs (`baseline`, `postmortems`, `contracts`, `multifile`) reporting TP/FN/FP/TN, Precision, Recall, F1, FPR, latency, and optional live Lean 4 proof rates (`--verify-lean`) in terminal, `leancat.bench.v1` JSON, or XSS-safe Markdown leaderboards.
+8. **Model-Agnostic BYOK Agentic Harness** — bring your own API key for **Google Gemini**, **Anthropic Claude**, **OpenAI**, **OpenRouter**, **Ollama** (local), or **Codex CLI**. Run multi-pass specialist audits with an **Adversarial Skeptic** cross-model critic (`--provider anthropic --skeptic-provider google`) and a sandboxed read-only **agentic tool-use investigation loop** (`--agentic`).
+9. **Inline Rust Contracts (`leancat contracts`), `.verdict.axioms` Trust Receipts & Per-Goal Lean 4 Proof-Repair** — write inline `/// @leancat requires { ... }`, `/// @leancat ensures { ... }`, `/// @leancat invariant { ... }`, and `/// @leancat total` doc-comment contracts directly on Solana Rust handlers and `#[account]` structs; separate mechanical Rust/Anchor patches from high-ROI mathematical invariants; require a SHA-256 human approval receipt before proving; run `lean -DwarningAsError=true` with `#print axioms` hygiene (forbidding `sorryAx` and custom axioms); emit deterministic `.verdict.axioms` trust receipts (`--verdict-out` / `/verdict`); and run targeted per-goal LLM-assisted proof repair (`--repair --only <prefix>`) with structured Lean 4 `unsolved goals` feedback and cryptographically locked theorem statements.
 
 Python 3.9+ stdlib-only with zero mandatory third-party dependencies.
+
+## Quick Install
+
+Install `leancat` globally in one command (macOS / Linux, Python 3.9+, zero third-party dependencies):
+
+```sh
+# 1. Recommended: install with uv or pipx
+uv tool install git+https://github.com/leancatharness/leancat.git
+# or
+pipx install git+https://github.com/leancatharness/leancat.git
+
+# 2. Or use the POSIX installer script (prefers uv -> pipx -> isolated ~/.local/share/leancat/venv)
+./scripts/install.sh
+./scripts/install.sh --from-local . --prefix ~/.local
+
+# 3. Local development checkout
+pip install -e .
+```
 
 ## BYOK Harness Setup (`connect`, `config`, `doctor`)
 
@@ -163,9 +182,12 @@ LEAN CAT ships with a curated **Solana Exploit Knowledge Base** (`EXP-WORMHOLE`,
 ./leancat exploits SOL-035
 ```
 
-## Aeneas Rust-to-Lean 4 Extraction Bridge (`leancat aeneas`)
+## Aeneas Implementation Proofs (`leancat aeneas --verify-impl`)
 
-Analyze which Rust functions are ready for compiler-backed Charon + Aeneas extraction into Lean 4, get functional-core refactor hints for Solana handlers, export a standalone pure-Rust crate, and optionally invoke `charon` + `aeneas`:
+Analyze which Rust functions are ready for compiler-backed Charon + Aeneas extraction into Lean 4, get functional-core refactor hints for Solana handlers, export a standalone pure-Rust crate, invoke `charon` + `aeneas`, and prove inline `/// @leancat` contracts directly against the extracted Lean 4 definitions:
+
+- **Compiler-Linked Provenance (`IMPLEMENTATION_LINK: aeneas_extracted_rust_implementation`)**: Instead of proving an abstract IR-synthesized model, `--verify-impl` binds generated Lean 4 theorems directly to the Aeneas-extracted definitions, checks them under `lean -DwarningAsError=true` with zero `sorryAx` or custom axioms, and records both `CORE_CRATE_SHA256` and `EXTRACTED_LEAN_SHA256` in `.verdict.axioms`.
+- **Refinement Drift Detection (`refinement_drift_detected`)**: Before proving, LEAN CAT compares the exported pure-Rust functional core against the extracted `.lean` definitions for missing functions, parameter arity/type mismatches, fallibility mismatches, and forbidden soundness escapes (`sorry`, `axiom`, `@[extern]`, `@[implemented_by]`, `native_decide`, `unsafe`, `partial def`). Any drift fails cleanly (`verdict: FAILED`) and refuses to emit `VERIFIED_NO_SORRY`.
 
 ```sh
 # 1. Inspect Aeneas readiness, functional-core refactor hints, and local toolchain
@@ -179,11 +201,35 @@ Analyze which Rust functions are ready for compiler-backed Charon + Aeneas extra
 ./leancat aeneas evals/solana/aeneas-core-math \
   --export-crate .leancat/aeneas-core \
   --extract-lean .leancat/aeneas-lean
+
+# 4. Verify /// @leancat contracts directly against Aeneas-extracted Lean 4 & emit .verdict.axioms
+./leancat aeneas evals/solana/aeneas-impl-verified \
+  --verify-impl \
+  --extracted-lean-dir evals/solana/aeneas-impl-verified/extracted_lean \
+  --verdict-out .leancat/aeneas-impl.verdict.axioms
 ```
 
-## GitHub Actions & CI Gate Mode (`leancat ci`)
+## GitHub Action (`action.yml`) & CI Gate Mode (`leancat ci`)
 
-Enforce deterministic security gates, SARIF 2.1.0 Code Scanning uploads, PR summary comments, and optional Lean 4 proof checks in CI (`0` = pass, `1` = gate failed, `2` = CLI/config error):
+Drop LEAN CAT into any Solana repository with the reusable GitHub Composite Action (`action.yml`) — zero third-party dependencies, safe `env:`-isolated inputs, automatic SARIF 2.1.0 upload, PR summary comments, and `readiness` / `sarif-file` / `pr-comment-file` / `verdict-axioms-file` / `exit-code` outputs:
+
+```yaml
+name: LEAN CAT Solana Audit
+on: [pull_request]
+permissions: { contents: read, security-events: write }
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leancatharness/leancat@main
+        with:
+          path: "."
+          fail-on: "high"
+          upload-sarif: "true"
+```
+
+You can also invoke the CI gate directly via `leancat ci` (`0` = pass, `1` = gate failed, `2` = CLI/config error):
 
 ```sh
 # Generate a minimal-permission GitHub Actions workflow (.github/workflows/leancat-audit.yml)
@@ -201,6 +247,30 @@ Enforce deterministic security gates, SARIF 2.1.0 Code Scanning uploads, PR summ
   --fail-on high \
   --proposal .leancat/anchor-limit/proposal.json \
   --approval .leancat/anchor-limit/approval.json
+```
+
+## Solana Security Benchmark Suite (`leancat bench`)
+
+Run the reproducible paired vulnerable/safe Solana benchmark harness across all 4 suites (`baseline`, `postmortems`, `contracts`, `multifile`) and optionally verify live Lean 4 proofs (`--verify-lean`):
+
+| Suite | Cases | TP | FN | FP | TN | Precision | Recall | F1 | FPR |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `baseline` | 29 | 14 | 0 | 0 | 15 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
+| `postmortems` | 20 | 10 | 0 | 0 | 10 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
+| `contracts` | 2 | 1 | 0 | 0 | 1 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
+| `multifile` | 9 | 4 | 0 | 0 | 5 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
+| **Total (Deterministic)** | **60** | **29** | **0** | **0** | **31** | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
+
+With `--verify-lean`, LEAN CAT additionally checks **46/46** synthesizable benchmark cases in Lean 4 (**33** `VERIFIED_NO_SORRY`, **13** `COUNTEREXAMPLE_PROVED`, **164** theorems, **0** failed, **0 `sorryAx`**).
+
+```sh
+# Run all 4 benchmark suites in the terminal (~0.4s deterministic)
+./leancat bench
+
+# Run a single suite, include live Lean 4 checks, or export a Markdown/JSON leaderboard
+./leancat bench --suite multifile --out .leancat/bench-multifile.md
+./leancat bench --suite contracts --verify-lean --json
+./leancat bench --json
 ```
 
 ## Interactive Terminal Console
@@ -223,7 +293,8 @@ Inside the console:
 - `/poc [LC-001 ...] [--harness litesvm|anchor|program-test] [--out <dir>] [--force]` — generate, inspect, and optionally export offline local-sandbox exploit PoC templates for open workspace findings
 - `/contracts` — display parsed inline `/// @leancat` Rust contracts (`requires` / `ensures` / `invariant` / `total`) and compiled Lean 4 signatures for the open workspace
 - `/exploits [query]` — browse historic Solana exploit playbooks, search by keyword/rule, or (with no query inside an open workspace) inspect the post-mortems matched to THIS workspace's attack surface
-- `/aeneas` — inspect Aeneas Rust-to-Lean 4 extraction readiness, functional-core refactor hints, and toolchain status
+- `/aeneas [--verify-impl] [--extracted-lean-dir <dir>]` — inspect Aeneas Rust-to-Lean 4 extraction readiness, refactor hints, toolchain status, or run implementation proof verification
+- `/bench [--suite <name>] [--verify-lean] [--json]` — run the Solana security benchmark suite and view precision/recall/F1/FPR metrics
 - `/propose` / `/toggle FV-001` — inspect and select proposed Lean 4 verification targets
 - `/approve` / `/prove` / `/prove --only <prefix>` / `/prove --repair --only <prefix>` — SHA-256 approve the exact proposal and run Lean 4 verification (optionally filtered by theorem prefix and/or with per-goal LLM proof-repair)
 - `/verdict [out_path]` — print the `.verdict.axioms` trust receipt after `/prove`, or export it symlink-safely to `out_path`
@@ -314,5 +385,5 @@ The paired benchmark in `evals/solana/` verifies both recall on vulnerable Ancho
 
 LEAN CAT strictly separates **static/LLM security audits**, **abstract Lean 4 state-model proofs**, and **compiler-extracted Rust proofs**:
 - Security audits never claim formal correctness or deployment certification.
-- Lean 4 checks forbid `sorryAx`, custom `axiom`, `unsafe`, and `implemented_by`, verify frozen theorem statements byte-for-byte during `--repair`, and explicitly distinguish `implementation_link: "abstract_model_synthesized_from_ir"` from compiler-extracted Charon/Aeneas proofs (`implementation_link: "aeneas_llbc_extracted_rust"`).
+- Lean 4 checks forbid `sorryAx`, custom `axiom`, `unsafe`, and `implemented_by`, verify frozen theorem statements byte-for-byte during `--repair`, and explicitly distinguish `implementation_link: "abstract_model_synthesized_from_ir"` from compiler-extracted Aeneas implementation proofs (`implementation_link: "aeneas_extracted_rust_implementation"` / `"aeneas_llbc_extracted_rust"`).
 - Built-in synthetic demos (`cedar`, `marble`, `quartz`, `slate`) and legacy `inputs`/`plan`/`inspect`/`approve`/`check-approval`/`prove-fixture` commands remain fully supported (`plan` always requires explicit `--allow-model-input`).

@@ -1,0 +1,10 @@
+[package]
+name = "aeneas-impl-verified"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+overflow-checks = true

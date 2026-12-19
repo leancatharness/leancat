@@ -1116,19 +1116,63 @@ def render_terminal_aeneas(
     view: View,
     readiness: Dict[str, Any],
     toolchain: Optional[Dict[str, Any]] = None,
+    *,
+    impl_verification: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Display Aeneas Rust-to-Lean 4 extraction readiness, refactor hints, and toolchain status."""
-    total = int(readiness.get("total_functions", 0) or 0)
-    ready_cnt = int(readiness.get("ready_count", 0) or 0)
-    refac_cnt = int(readiness.get("refactorable_count", 0) or 0)
-    incomp_cnt = int(readiness.get("incompatible_count", 0) or 0)
+    """Display Aeneas Rust-to-Lean 4 extraction readiness, refactor hints, toolchain, and implementation proof status."""
+    raw_report = readiness if isinstance(readiness, dict) else {}
+    actual_readiness = (
+        raw_report.get("readiness")
+        if isinstance(raw_report.get("readiness"), dict)
+        else raw_report
+    )
+    actual_toolchain = (
+        toolchain
+        if toolchain is not None
+        else (
+            raw_report.get("toolchain")
+            if isinstance(raw_report.get("toolchain"), dict)
+            else None
+        )
+    )
+    actual_impl = impl_verification
+    if actual_impl is None:
+        if isinstance(raw_report.get("implementation_verification"), dict):
+            actual_impl = raw_report["implementation_verification"]
+        elif any(
+            k in raw_report
+            for k in (
+                "implementation_link",
+                "verdict",
+                "refinement",
+                "core_crate_sha256",
+                "extracted_lean_sha256",
+            )
+        ):
+            actual_impl = raw_report
+
+    total = int(actual_readiness.get("total_functions", 0) or 0)
+    ready_cnt = int(actual_readiness.get("ready_count", 0) or 0)
+    refac_cnt = int(actual_readiness.get("refactorable_count", 0) or 0)
+    incomp_cnt = int(actual_readiness.get("incompatible_count", 0) or 0)
+
+    if total == 0 and isinstance(actual_impl, dict) and "total_functions" not in actual_readiness:
+        header_detail = (
+            f"verdict: {safe(actual_impl.get('verdict', 'UNKNOWN'))}  ·  "
+            f"link: {safe(actual_impl.get('implementation_link', 'unknown'))}"
+        )
+    else:
+        header_detail = (
+            f"{ready_cnt} ready  ·  {refac_cnt} refactorable  ·  "
+            f"{incomp_cnt} incompatible  ({total} Rust function(s))"
+        )
 
     view.header(
         "AENEAS RUST-TO-LEAN 4 READINESS",
-        f"{ready_cnt} ready  ·  {refac_cnt} refactorable  ·  {incomp_cnt} incompatible  ({total} Rust function(s))",
+        header_detail,
     )
 
-    if isinstance(toolchain, dict) and toolchain:
+    if isinstance(actual_toolchain, dict) and actual_toolchain:
         view.para("TOOLCHAIN STATUS", "blue", 2)
         for key, label in (
             ("charon", "Charon"),
@@ -1136,13 +1180,13 @@ def render_terminal_aeneas(
             ("cargo", "Cargo"),
             ("rustc", "Rustc"),
         ):
-            info = toolchain.get(key) or {}
+            info = actual_toolchain.get(key) or {}
             if info.get("available"):
-                ver = info.get("version") or "installed"
+                ver = safe(info.get("version") or "installed")
                 view.para(f"{label:<8} OK · {ver}", "green", 4)
             else:
                 view.para(f"{label:<8} not installed", "gray", 4)
-        ext_ready = bool(toolchain.get("ready_for_extraction"))
+        ext_ready = bool(actual_toolchain.get("ready_for_extraction"))
         view.para(
             "Extraction pipeline: READY (charon + aeneas + cargo available)"
             if ext_ready
@@ -1153,36 +1197,158 @@ def render_terminal_aeneas(
         view.write()
 
     if total == 0:
-        view.note("No Rust functions found in the loaded workspace.", "gray")
-        return
-
-    ready_fns = [fn for fn in (readiness.get("ready_functions") or []) if isinstance(fn, dict)]
-    view.para(f"READY FOR AENEAS EXTRACTION ({ready_cnt})", "green" if ready_fns else "gray", 2)
-    if ready_fns:
-        for fn in ready_fns:
-            loc = f"{fn.get('file', '')}:{fn.get('line', '')}" if fn.get("file") else ""
-            params = fn.get("params", "")
-            ret = fn.get("return_type", "")
-            sig = f"({params}) -> {ret}" if ret else f"({params})"
-            view.para(f"{fn.get('name', 'unknown')}{sig}" + (f"  [{loc}]" if loc else ""), "white", 4)
+        if not isinstance(actual_impl, dict):
+            view.note("No Rust functions found in the loaded workspace.", "gray")
+            return
     else:
-        view.para("None yet. Extract pure arithmetic/accounting logic into a pure Rust module.", "gray", 4)
+        ready_fns = [
+            fn for fn in (actual_readiness.get("ready_functions") or []) if isinstance(fn, dict)
+        ]
+        view.para(
+            f"READY FOR AENEAS EXTRACTION ({ready_cnt})",
+            "green" if ready_fns else "gray",
+            2,
+        )
+        if ready_fns:
+            for fn in ready_fns:
+                loc = (
+                    f"{safe(fn.get('file', ''))}:{safe(fn.get('line', ''))}"
+                    if fn.get("file")
+                    else ""
+                )
+                params = safe(fn.get("params", ""))
+                ret = safe(fn.get("return_type", ""))
+                sig = f"({params}) -> {ret}" if ret else f"({params})"
+                view.para(
+                    f"{safe(fn.get('name', 'unknown'))}{sig}" + (f"  [{loc}]" if loc else ""),
+                    "white",
+                    4,
+                )
+        else:
+            view.para(
+                "None yet. Extract pure arithmetic/accounting logic into a pure Rust module.",
+                "gray",
+                4,
+            )
 
-    refac_cands = [rc for rc in (readiness.get("refactor_candidates") or []) if isinstance(rc, dict)]
-    if refac_cands:
-        view.write()
-        view.para(f"REFACTORABLE HANDLERS — FUNCTIONAL CORE HINTS ({refac_cnt})", "amber", 2)
-        for rc in refac_cands:
-            loc = f"{rc.get('file', '')}:{rc.get('line', '')}" if rc.get("file") else ""
-            view.para(f"{rc.get('name', 'unknown')}" + (f"  [{loc}]" if loc else ""), "white", 4)
-            if rc.get("hint"):
-                view.para("Hint: " + str(rc["hint"]), "blue", 6)
+        refac_cands = [
+            rc for rc in (actual_readiness.get("refactor_candidates") or []) if isinstance(rc, dict)
+        ]
+        if refac_cands:
+            view.write()
+            view.para(f"REFACTORABLE HANDLERS — FUNCTIONAL CORE HINTS ({refac_cnt})", "amber", 2)
+            for rc in refac_cands:
+                loc = (
+                    f"{safe(rc.get('file', ''))}:{safe(rc.get('line', ''))}"
+                    if rc.get("file")
+                    else ""
+                )
+                view.para(
+                    f"{safe(rc.get('name', 'unknown'))}" + (f"  [{loc}]" if loc else ""),
+                    "white",
+                    4,
+                )
+                if rc.get("hint"):
+                    view.para("Hint: " + safe(rc["hint"]), "blue", 6)
 
-    blockers = readiness.get("blockers_summary") or {}
-    if isinstance(blockers, dict) and blockers:
+        blockers = actual_readiness.get("blockers_summary") or {}
+        if isinstance(blockers, dict) and blockers:
+            view.write()
+            parts = [
+                f"{safe(k)}: {int(v)}"
+                for k, v in sorted(blockers.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+            ]
+            view.para("Top blockers: " + "  ·  ".join(parts), "gray", 2)
+
+    if isinstance(actual_impl, dict) and actual_impl:
+        status = safe(actual_impl.get("status") or "unknown")
+        verdict = safe(actual_impl.get("verdict") or "FAILED")
+        impl_link = safe(actual_impl.get("implementation_link") or "unknown")
+        core_sha = safe(str(actual_impl.get("core_crate_sha256") or ""))
+        extracted_sha = safe(str(actual_impl.get("extracted_lean_sha256") or ""))
+        lean_tc = safe(str(actual_impl.get("lean_toolchain") or ""))
+        refinement = actual_impl.get("refinement")
+        results = [r for r in (actual_impl.get("results") or []) if isinstance(r, dict)]
+
+        if verdict == "VERIFIED_NO_SORRY" and status == "proved":
+            status_tone = "green"
+        elif status == "toolchain_unavailable":
+            status_tone = "amber"
+        else:
+            status_tone = "red"
+
         view.write()
-        parts = [f"{k}: {v}" for k, v in sorted(blockers.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))]
-        view.para("Top blockers: " + "  ·  ".join(parts), "gray", 2)
+        view.para("AENEAS IMPLEMENTATION PROOF STATUS", "blue", 2)
+        view.para(
+            f"Verdict: {verdict}  ·  Status: {status}  ·  Link: {impl_link}",
+            status_tone,
+            4,
+        )
+        hash_parts: List[str] = []
+        if core_sha:
+            hash_parts.append(f"core_crate_sha256={core_sha[:16]}")
+        if extracted_sha:
+            hash_parts.append(f"extracted_lean_sha256={extracted_sha[:16]}")
+        if lean_tc:
+            hash_parts.append(f"toolchain={lean_tc}")
+        if hash_parts:
+            view.para("  ·  ".join(hash_parts), "gray", 4)
+
+        if isinstance(refinement, dict):
+            matched_fns = [
+                safe(fn) for fn in (refinement.get("matched_functions") or []) if str(fn).strip()
+            ]
+            unmatched_core = [
+                safe(fn)
+                for fn in (refinement.get("unmatched_core_functions") or [])
+                if str(fn).strip()
+            ]
+            drift_detected = bool(refinement.get("drift_detected"))
+            ref_tone = "red" if drift_detected else "green"
+            ref_label = "DRIFT DETECTED" if drift_detected else "ALIGNED"
+            view.para(
+                f"Refinement: {ref_label}  ·  matched {len(matched_fns)} core function(s)"
+                + (f" ({', '.join(matched_fns[:8])})" if matched_fns else "")
+                + (f"  ·  unmatched: {', '.join(unmatched_core[:6])}" if unmatched_core else ""),
+                ref_tone,
+                4,
+            )
+            for reason in (refinement.get("drift_reasons") or [])[:10]:
+                view.para("- " + safe(reason), "red", 6)
+
+        if results:
+            proved_cnt = sum(
+                1 for r in results if str(r.get("status", "")).lower() == "proved"
+            )
+            view.para(
+                f"Implementation Theorems: {proved_cnt}/{len(results)} proved",
+                "green" if proved_cnt == len(results) else "red",
+                4,
+            )
+            for item in results:
+                thm_status = safe(item.get("status") or "unknown").upper()
+                thm_name = safe(item.get("theorem") or "unknown")
+                axioms = [safe(a) for a in (item.get("axioms") or []) if str(a).strip()]
+                ax_str = ", ".join(axioms) if axioms else "none"
+                view.para(
+                    f"{thm_status}  {thm_name}  (axioms: {ax_str})",
+                    "green" if thm_status == "PROVED" else "red",
+                    6,
+                )
+
+        if actual_impl.get("error"):
+            view.para("Error: " + safe(actual_impl["error"]), "red", 4)
+
+        for step in (actual_impl.get("next_steps") or []):
+            if str(step).strip():
+                view.para("Next: " + safe(step), "amber", 4)
+
+        if actual_impl.get("verdict_axioms_path"):
+            view.para(
+                "Verdict receipt saved: " + safe(actual_impl["verdict_axioms_path"]),
+                "green",
+                4,
+            )
 
 
 def _extract_contract_exprs(clauses: Any) -> List[str]:
@@ -1510,5 +1676,124 @@ def render_terminal_poc(
         view.write()
         view.note(
             f"Wrote {len(paths_clean)} PoC file(s): " + ", ".join(paths_clean),
+            "green",
+        )
+
+
+def render_terminal_bench(view: View, bench_result: Dict[str, Any]) -> None:
+    """Display Solana Security & Lean 4 benchmark metrics cleanly in the terminal."""
+    data = bench_result if isinstance(bench_result, dict) else {}
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    by_suite = data.get("by_suite") if isinstance(data.get("by_suite"), dict) else {}
+    lean_ver = data.get("lean_verification")
+    suites = [safe(s) for s in (data.get("suites") or []) if str(s).strip()]
+    cases = [c for c in (data.get("cases") or []) if isinstance(c, dict)]
+
+    mode = safe(data.get("mode") or "deterministic")
+    provider = safe(data.get("provider") or "")
+    model = safe(data.get("model") or "")
+    mode_lbl = (
+        f"{mode} ({provider or 'default'}/{model or 'default'})"
+        if mode == "byok_llm" and (provider or model)
+        else mode
+    )
+
+    total_cases = int(summary.get("total_cases", len(cases)) or 0)
+    tp = int(summary.get("tp", 0) or 0)
+    fn = int(summary.get("fn", 0) or 0)
+    fp = int(summary.get("fp", 0) or 0)
+    tn = int(summary.get("tn", 0) or 0)
+    prec = float(summary.get("precision", 0.0) or 0.0) * 100.0
+    rec = float(summary.get("recall", 0.0) or 0.0) * 100.0
+    f1 = float(summary.get("f1", 0.0) or 0.0) * 100.0
+    fpr = float(summary.get("false_positive_rate", 0.0) or 0.0) * 100.0
+    total_ms = float(summary.get("total_duration_ms", 0.0) or 0.0)
+    avg_ms = float(summary.get("avg_duration_ms", 0.0) or 0.0)
+
+    suites_str = ", ".join(suites) if suites else "none"
+    view.header(
+        "SOLANA SECURITY BENCHMARK",
+        f"{total_cases} case(s)  ·  mode: {mode_lbl}  ·  suites: {suites_str}",
+    )
+
+    headline_tone = "green" if (total_cases > 0 and fn == 0 and fp == 0) else "amber"
+    view.para(
+        f"Precision: {prec:.1f}%  ·  Recall: {rec:.1f}%  ·  F1: {f1:.1f}%  ·  FPR: {fpr:.1f}%",
+        headline_tone,
+        2,
+    )
+    view.para(
+        f"TP: {tp}  ·  FN: {fn}  ·  FP: {fp}  ·  TN: {tn}  ·  "
+        f"Latency: {total_ms:.1f} ms ({avg_ms:.1f} ms/case)",
+        "white",
+        2,
+    )
+
+    if isinstance(lean_ver, dict):
+        checked = int(lean_ver.get("cases_checked", 0) or 0)
+        proved_ce = int(lean_ver.get("proved_or_counterexample", 0) or 0)
+        vns = int(lean_ver.get("verified_no_sorry", 0) or 0)
+        cep = int(lean_ver.get("counterexample_proved", 0) or 0)
+        failed = int(lean_ver.get("failed", 0) or 0)
+        thms = int(lean_ver.get("total_theorems", 0) or 0)
+        zero_sorry = bool(lean_ver.get("zero_sorry_all", False))
+        proof_rate = float(lean_ver.get("proof_rate", 0.0) or 0.0) * 100.0
+        lean_ms = float(lean_ver.get("total_duration_ms", 0.0) or 0.0)
+        lean_tone = "green" if (failed == 0 and zero_sorry) else "red"
+
+        view.write()
+        view.para("LEAN 4 VERIFICATION BENCHMARK", "blue", 2)
+        view.para(
+            f"{proved_ce}/{checked} proved/counterexample ({proof_rate:.1f}%)  ·  "
+            f"VERIFIED_NO_SORRY: {vns}  ·  COUNTEREXAMPLE_PROVED: {cep}  ·  Failed: {failed}",
+            lean_tone,
+            4,
+        )
+        view.para(
+            f"Theorems: {thms}  ·  Zero sorryAx all: {'YES' if zero_sorry else 'NO'}  ·  "
+            f"Lean time: {lean_ms:.1f} ms",
+            "gray",
+            4,
+        )
+
+    if by_suite:
+        view.write()
+        view.para("PER-SUITE BREAKDOWN", "blue", 2)
+        ordered_suites = [s for s in (data.get("suites") or []) if s in by_suite] + [
+            s for s in by_suite if s not in (data.get("suites") or [])
+        ]
+        for s_name in ordered_suites:
+            sm = by_suite.get(s_name) or {}
+            sc = int(sm.get("total_cases", 0) or 0)
+            stp = int(sm.get("tp", 0) or 0)
+            sfn = int(sm.get("fn", 0) or 0)
+            sfp = int(sm.get("fp", 0) or 0)
+            stn = int(sm.get("tn", 0) or 0)
+            sprec = float(sm.get("precision", 0.0) or 0.0) * 100.0
+            srec = float(sm.get("recall", 0.0) or 0.0) * 100.0
+            sfpr = float(sm.get("false_positive_rate", 0.0) or 0.0) * 100.0
+            savg = float(sm.get("avg_duration_ms", 0.0) or 0.0)
+            s_tone = "green" if (sfn == 0 and sfp == 0) else "amber"
+            view.para(
+                f"{safe(s_name):<12} {sc:>2} case(s)  ·  "
+                f"TP={stp} FN={sfn} FP={sfp} TN={stn}  ·  "
+                f"Prec={sprec:.1f}% Rec={srec:.1f}% FPR={sfpr:.1f}%  ·  {savg:.1f} ms/case",
+                s_tone,
+                4,
+            )
+
+    mismatches = [c for c in cases if str(c.get("outcome", "")).upper() in ("FN", "FP")]
+    if mismatches:
+        view.write()
+        view.para(f"MISCLASSIFIED CASES ({len(mismatches)})", "red", 2)
+        for c in mismatches:
+            cid = safe(c.get("id") or c.get("name") or "unknown")
+            outcome = safe(c.get("outcome") or "")
+            rules = ", ".join(safe(r) for r in (c.get("rule_ids") or []) if str(r).strip()) or "none"
+            view.para(f"{outcome}  {cid}  (rules: {rules})", "red", 4)
+    elif total_cases > 0:
+        view.write()
+        view.note(
+            f"All {total_cases} benchmark case(s) classified cleanly (0 false negatives, 0 false positives).",
             "green",
         )

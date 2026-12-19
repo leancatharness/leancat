@@ -2,24 +2,44 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from leancat.analyze.contracts import (
+    ContractClause,
+    FunctionContract,
+    _extract_contract_bounds_with_clause,
+    _find_balance_sub_clause,
+    parse_leancat_contracts,
+    sanitize_lean_ident,
+)
+from leancat.analyze.lean_parser import mask_lean_code
 from leancat.analyze.rust_parser import (
     FunctionItem,
     ProgramIR,
     _find_matching,
     _leading_attributes,
     _split_top_level,
+    parse_program_ir,
 )
-from leancat.common import digest
+from leancat.common import MAX_AUDIT_FILE_BYTES, MAX_AUDIT_TOTAL_BYTES, digest
 from leancat.config import scrub_secrets
+from leancat.ingest import ingest_target
+from leancat.verdict import (
+    ALLOWED_AXIOMS,
+    FORBIDDEN_AXIOMS,
+    classify_verdict,
+    render_verdict_axioms,
+    write_verdict_axioms,
+)
 
 _SAFE_ENV_KEYS: Tuple[str, ...] = (
     "PATH",
@@ -339,9 +359,12 @@ def _is_macos_system_symlink(path: Path) -> bool:
 
 def _reject_symlink_path(path: Path) -> None:
     """Reject symlink target or unsafe symlink ancestor directories."""
-    if path.is_symlink():
+    if path.is_symlink() and not _is_macos_system_symlink(path):
         raise ValueError(f"refusing to use symlink path: {path}")
-    for ancestor in path.parents:
+    abs_path = Path(os.path.abspath(str(path)))
+    if abs_path.is_symlink() and not _is_macos_system_symlink(abs_path):
+        raise ValueError(f"refusing to use symlink path: {path}")
+    for ancestor in abs_path.parents:
         if ancestor == Path(ancestor.anchor):
             break
         if ancestor.is_symlink() and not _is_macos_system_symlink(ancestor):
@@ -791,3 +814,1463 @@ def run_aeneas_extraction(
         "charon_version": charon_version,
         "aeneas_version": aeneas_version,
     }
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Aeneas Extracted Rust Implementation Proofs & Refinement Drift
+# ---------------------------------------------------------------------------
+
+AENEAS_IMPL_VERIFY_FORMAT = "leancat.aeneas-impl-verify.v1"
+
+_VALID_MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+_EXTRACTED_LEAN_FORBIDDEN: Tuple[Tuple[re.Pattern, str], ...] = (
+    (re.compile(r"\bsorry\b"), "sorry"),
+    (re.compile(r"\bsorryAx\b"), "sorryAx"),
+    (re.compile(r"\badmit\b"), "admit"),
+    (re.compile(r"\baxiom\b"), "axiom"),
+    (re.compile(r"\bnative_decide\b"), "native_decide"),
+    (
+        re.compile(
+            r"(?:@|(?<![A-Za-z0-9_.'’])attribute\s+(?:(?:local|scoped)\s+)?)\[[^\]]*\bextern\b|\bextern\b"
+        ),
+        "@[extern]",
+    ),
+    (
+        re.compile(
+            r"(?:@|(?<![A-Za-z0-9_.'’])attribute\s+(?:(?:local|scoped)\s+)?)\[[^\]]*\bimplemented_by\b|\bimplemented_by\b"
+        ),
+        "@[implemented_by]",
+    ),
+    (re.compile(r"\bunsafe\b"), "unsafe"),
+    (re.compile(r"\bcsimp\b"), "csimp"),
+    (re.compile(r"#[ \t]*eval\b"), "#eval"),
+    (re.compile(r"#[ \t]*reduce\b"), "#reduce"),
+    (re.compile(r"\brun_cmd\b"), "run_cmd"),
+    (re.compile(r"\bvariables?\b"), "variable"),
+    (re.compile(r"\bpartial\s+(?:def|instance)\b"), "partial def"),
+)
+
+_LEAN_NS_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$")
+_LEAN_END_RE = re.compile(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_.]*))?\s*$")
+_LEAN_DEF_START_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:@\[[^\]]*\]\s*)*"
+    r"(?:(?:private|protected|noncomputable|local|scoped)\s+)*"
+    r"(?:def|abbrev)\s+(?P<name>[A-Za-z_][A-Za-z0-9_.'’]*)\b"
+)
+_LEAN_TOP_BOUNDARY_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:@\[[^\]]*\]\s*)*"
+    r"(?:(?:private|protected|noncomputable|local|scoped|partial|unsafe)\s+)*"
+    r"(?:namespace|end|structure|inductive|class|def|abbrev|opaque|theorem|lemma|example|"
+    r"axiom|constant|instance|section|variable|variables|open|import|set_option|attribute|#)\b"
+)
+_ALL_CAPS_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+_RUST_INT_TYPES = frozenset({
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "i8", "i16", "i32", "i64", "i128", "isize",
+})
+_LEAN_NUMERIC_TYPES = frozenset({
+    "Nat", "Int", "UInt8", "UInt16", "UInt32", "UInt64", "USize",
+    "U8", "U16", "U32", "U64", "U128", "Usize",
+    "I8", "I16", "I32", "I64", "I128", "Isize",
+})
+
+
+def _bundle_sha256(files: Dict[str, str]) -> str:
+    """Compute a deterministic SHA-256 hex digest over sorted relative paths and UTF-8 contents."""
+    hasher = hashlib.sha256()
+    for relpath in sorted(files.keys()):
+        rel_b = str(relpath).encode("utf-8")
+        content_b = str(files[relpath]).encode("utf-8")
+        hasher.update(rel_b)
+        hasher.update(b"\0")
+        hasher.update(str(len(content_b)).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(content_b)
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def _read_regular_utf8_nosymlink(path: Path, *, max_bytes: int = MAX_AUDIT_FILE_BYTES) -> Tuple[str, int]:
+    """Read a regular UTF-8 file rejecting symlinks via O_NOFOLLOW and bounding size."""
+    _reject_symlink_path(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing to read symlink file: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"expected a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"file exceeds maximum allowed size ({max_bytes} bytes): {path}")
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"file exceeds maximum allowed size ({max_bytes} bytes): {path}")
+    if b"\0" in raw:
+        raise ValueError(f"refusing to read binary file with NUL bytes: {path}")
+    try:
+        return raw.decode("utf-8"), len(raw)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"file is not valid UTF-8: {path}") from exc
+
+
+def _load_extracted_lean_dir(lean_dir: Path) -> Dict[str, str]:
+    """Safely load all `.lean` files under `lean_dir`, rejecting symlinks and enforcing size limits."""
+    root = Path(lean_dir)
+    _reject_symlink_path(root)
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"extracted_lean_dir does not exist or is not a directory: {root}")
+
+    loaded: Dict[str, str] = {}
+    total_bytes = 0
+
+    for current, dirs, files in os.walk(root, followlinks=False):
+        cur_path = Path(current)
+        _reject_symlink_path(cur_path)
+        for d in list(dirs):
+            sub = cur_path / d
+            if sub.is_symlink():
+                raise ValueError(f"refusing to traverse symlink directory inside extracted_lean_dir: {sub}")
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+
+        for fname in sorted(files):
+            fpath = cur_path / fname
+            if fpath.is_symlink():
+                raise ValueError(f"refusing to read symlink inside extracted_lean_dir: {fpath}")
+            if not fname.endswith(".lean"):
+                continue
+            text, nbytes = _read_regular_utf8_nosymlink(fpath, max_bytes=MAX_AUDIT_FILE_BYTES)
+            total_bytes += nbytes
+            if total_bytes > MAX_AUDIT_TOTAL_BYTES:
+                raise ValueError(
+                    f"extracted_lean_dir exceeds total byte limit ({MAX_AUDIT_TOTAL_BYTES} bytes)"
+                )
+            rel = fpath.relative_to(root).as_posix()
+            loaded[rel] = text
+
+    if not loaded:
+        raise ValueError(f"no .lean files found in extracted_lean_dir: {root}")
+    return loaded
+
+
+def _find_forbidden_lean_markers(extracted_lean_files: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Scan comment/string-masked Lean 4 sources for forbidden soundness escapes."""
+    hits: List[Dict[str, Any]] = []
+    for relpath, source in sorted(extracted_lean_files.items()):
+        masked = mask_lean_code(source)
+        for line_no, mline in enumerate(masked.splitlines(), 1):
+            for pat, label in _EXTRACTED_LEAN_FORBIDDEN:
+                if pat.search(mline):
+                    hits.append({
+                        "file": relpath,
+                        "line": line_no,
+                        "marker": label,
+                    })
+    return hits
+
+
+def _parse_rust_params(params_raw: str) -> List[Tuple[str, str]]:
+    """Parse Rust parameter list string into [(param_name, param_type), ...]."""
+    cleaned = (params_raw or "").strip()
+    if not cleaned:
+        return []
+    out: List[Tuple[str, str]] = []
+    for tok in _split_top_level(cleaned, ",", include_angles=True):
+        part = tok.strip()
+        if not part:
+            continue
+        if re.fullmatch(r"&(?:mut\s+)?self|mut\s+self|self", part):
+            out.append(("self", "Self"))
+            continue
+        if ":" in part:
+            raw_name, raw_ty = part.split(":", 1)
+            pname = re.sub(r"^(?:mut|ref)\s+", "", raw_name.strip()).strip()
+            out.append((pname or "_", raw_ty.strip()))
+        else:
+            out.append((part, ""))
+    return out
+
+
+def _rust_guard_features(fn: FunctionItem) -> Dict[str, bool]:
+    body = fn.masked_body or ""
+    ret = (fn.return_type or "").strip()
+    return {
+        "has_checked_sub": bool(re.search(r"\.checked_sub\s*\(", body)),
+        "has_checked_add": bool(re.search(r"\.checked_add\s*\(", body)),
+        "has_checked_mul": bool(re.search(r"\.checked_mul\s*\(", body)),
+        "has_checked_div": bool(re.search(r"\.checked_div\s*\(", body)),
+        "has_zero_guard": bool(re.search(r"(?:==|!=|>|<)\s*0\b|\b0\s*(?:==|!=|<|>)", body)),
+        "has_range_guard": bool(
+            re.search(r"\.\.=", body)
+            or (re.search(r">=|>", body) and re.search(r"<=|<", body))
+        ),
+        "returns_fallible": bool(re.search(r"\b(?:Option|Result)\s*<", ret)),
+    }
+
+
+def _parse_core_rust_functions(
+    ir: ProgramIR, core_crate_files: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    """Extract pure-Rust core function signatures and arithmetic/guard structure."""
+    rust_only = {k: v for k, v in core_crate_files.items() if k.endswith(".rs")}
+    source_ir = parse_program_ir(rust_only) if rust_only else ir
+
+    functions: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    if rust_only and source_ir.functions:
+        target_fns = source_ir.functions
+    else:
+        readiness = analyze_aeneas_readiness(ir)
+        ready_keys = {
+            (item["file"], item["line"], item["name"])
+            for item in readiness["ready_functions"]
+        }
+        target_fns = [
+            fn for fn in ir.functions if (fn.file, fn.start_line, fn.name) in ready_keys
+        ]
+
+    for fn in target_fns:
+        if fn.name in seen:
+            continue
+        _, attrs = _function_masked_signature_and_attrs(source_ir, fn)
+        if any(re.search(r"#\[\s*test\s*\]", a) for a in attrs):
+            continue
+        seen.add(fn.name)
+        params = _parse_rust_params(fn.params)
+        functions.append({
+            "name": fn.name,
+            "file": fn.file,
+            "line": fn.start_line,
+            "params": [{"name": n, "type": t} for n, t in params],
+            "param_count": len(params),
+            "return_type": (fn.return_type or "").strip(),
+            "guards": _rust_guard_features(fn),
+        })
+    return functions
+
+
+def _find_top_level_assign(text: str) -> int:
+    """Return index of first `:=` at paren/brace/bracket depth 0, or -1."""
+    depth_p = 0
+    depth_b = 0
+    depth_s = 0
+    i = 0
+    n = len(text)
+    while i < n - 1:
+        ch = text[i]
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")" and depth_p > 0:
+            depth_p -= 1
+        elif ch == "{":
+            depth_b += 1
+        elif ch == "}" and depth_b > 0:
+            depth_b -= 1
+        elif ch == "[":
+            depth_s += 1
+        elif ch == "]" and depth_s > 0:
+            depth_s -= 1
+        elif depth_p == 0 and depth_b == 0 and depth_s == 0 and ch == ":" and text[i + 1] == "=":
+            return i
+        i += 1
+    return -1
+
+
+def _parse_lean_header(header: str) -> Tuple[List[Tuple[str, str]], str]:
+    """Parse Lean 4 `def` header (between name and `:=`) into `(explicit_params, return_type)`."""
+    params: List[Tuple[str, str]] = []
+    n = len(header)
+    i = 0
+    return_type = ""
+
+    while i < n:
+        while i < n and header[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = header[i]
+        if ch == ":":
+            return_type = " ".join(header[i + 1 :].split()).strip()
+            break
+        if ch == "(":
+            close_idx = _find_matching(header, i, "(", ")")
+            if close_idx == -1:
+                break
+            inner = header[i + 1 : close_idx].strip()
+            # Split inside binder at top-level ':'
+            colon_idx = -1
+            dp = db = ds = 0
+            for k, c in enumerate(inner):
+                if c == "(":
+                    dp += 1
+                elif c == ")" and dp > 0:
+                    dp -= 1
+                elif c == "{":
+                    db += 1
+                elif c == "}" and db > 0:
+                    db -= 1
+                elif c == "[":
+                    ds += 1
+                elif c == "]" and ds > 0:
+                    ds -= 1
+                elif c == ":" and dp == 0 and db == 0 and ds == 0:
+                    colon_idx = k
+                    break
+            if colon_idx != -1:
+                names_part = inner[:colon_idx].strip()
+                ty_part = " ".join(inner[colon_idx + 1 :].split()).strip()
+                for nm in names_part.split():
+                    if nm:
+                        params.append((nm, ty_part))
+            else:
+                for nm in inner.split():
+                    if nm:
+                        params.append((nm, ""))
+            i = close_idx + 1
+            continue
+        if ch == "{":
+            close_idx = _find_matching(header, i, "{", "}")
+            i = (close_idx + 1) if close_idx != -1 else n
+            continue
+        if ch == "[":
+            close_idx = _find_matching(header, i, "[", "]")
+            i = (close_idx + 1) if close_idx != -1 else n
+            continue
+        # Bare parameter name before ':'
+        m = re.match(r"[A-Za-z_][A-Za-z0-9_.'’]*", header[i:])
+        if m:
+            params.append((m.group(0), ""))
+            i += m.end()
+        else:
+            i += 1
+
+    return params, return_type
+
+
+def _lean_guard_features(body: str, return_type: str) -> Dict[str, bool]:
+    return {
+        "has_sub": bool(re.search(r"(?<![A-Za-z0-9_])-(?![->])|\bNat\.sub\b", body)),
+        "has_add": bool(re.search(r"\+|\bNat\.add\b", body)),
+        "has_mul": bool(re.search(r"\*|\bNat\.mul\b", body)),
+        "has_div": bool(re.search(r"/|\bNat\.div\b", body)),
+        "has_zero_guard": bool(
+            re.search(r"(?:=|==|≠|!=|>|<)\s*0\b|\b0\s*(?:=|==|≠|!=|<|>)", body)
+        ),
+        "has_range_guard": bool(
+            re.search(r"(?:<=|≤).*(?:∧|&&).*(?:<=|≤)", body, re.DOTALL)
+            or re.search(r"(?:>=|≥).*(?:∧|&&).*(?:<=|≤)", body, re.DOTALL)
+        ),
+        "returns_fallible": bool(
+            re.search(r"\b(?:Option|Result|Except)\b", return_type)
+            or re.search(r"\b(?:some|none|ok|fail|Except\.ok|Except\.error)\b", body)
+        ),
+    }
+
+
+def _parse_extracted_lean_defs(
+    extracted_lean_files: Dict[str, str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """Parse Lean 4 `def`/`abbrev` declarations and numeric constants from extracted `.lean` files."""
+    defs: List[Dict[str, Any]] = []
+    constants: Dict[str, Dict[str, Any]] = {}
+
+    for relpath, source in sorted(extracted_lean_files.items()):
+        masked = mask_lean_code(source)
+        masked_lines = masked.splitlines()
+        orig_lines = source.splitlines()
+        ns_stack: List[str] = []
+
+        idx = 0
+        total_lines = len(masked_lines)
+        while idx < total_lines:
+            mline = masked_lines[idx]
+            ns_m = _LEAN_NS_RE.match(mline)
+            if ns_m:
+                ns_parts = [p for p in ns_m.group(1).split(".") if p]
+                ns_stack.extend(ns_parts)
+                idx += 1
+                continue
+            end_m = _LEAN_END_RE.match(mline)
+            if end_m:
+                end_name = end_m.group(1)
+                if end_name:
+                    end_parts = [p for p in end_name.split(".") if p]
+                    if len(ns_stack) >= len(end_parts) and ns_stack[-len(end_parts) :] == end_parts:
+                        del ns_stack[-len(end_parts) :]
+                    elif ns_stack:
+                        ns_stack.pop()
+                elif ns_stack:
+                    ns_stack.pop()
+                idx += 1
+                continue
+
+            dm = _LEAN_DEF_START_RE.match(mline)
+            if not dm:
+                idx += 1
+                continue
+
+            def_indent = len(dm.group("indent"))
+            raw_name = dm.group("name")
+            start_line = idx + 1
+            block_masked = [mline]
+            block_raw = [orig_lines[idx] if idx < len(orig_lines) else ""]
+            scan = idx + 1
+            while scan < total_lines:
+                nxt_m = masked_lines[scan]
+                if nxt_m.strip():
+                    bm = _LEAN_TOP_BOUNDARY_RE.match(nxt_m)
+                    if bm and len(bm.group("indent")) <= def_indent:
+                        break
+                block_masked.append(nxt_m)
+                block_raw.append(orig_lines[scan] if scan < len(orig_lines) else "")
+                scan += 1
+
+            joined_masked = "\n".join(block_masked)
+            joined_raw = "\n".join(block_raw)
+            name_end = dm.end()
+            after_name = joined_masked[name_end:]
+            assign_pos = _find_top_level_assign(after_name)
+            if assign_pos != -1:
+                header_part = after_name[:assign_pos]
+                body_masked = after_name[assign_pos + 2 :].strip()
+                body_raw = joined_raw[name_end + assign_pos + 2 :].strip() if name_end + assign_pos + 2 <= len(joined_raw) else body_masked
+            else:
+                header_part = after_name
+                body_masked = ""
+                body_raw = ""
+
+            params, return_type = _parse_lean_header(header_part)
+            short_name = raw_name.rsplit(".", 1)[-1]
+            qualified_name = ".".join([*ns_stack, raw_name]) if ns_stack else raw_name
+
+            int_val: Optional[int] = None
+            if not params:
+                lit_m = re.fullmatch(r"\s*(\d+)\s*", body_masked)
+                if lit_m:
+                    int_val = int(lit_m.group(1))
+
+            is_constant = bool(not params and _ALL_CAPS_CONST_RE.fullmatch(short_name))
+            entry = {
+                "name": short_name,
+                "qualified_name": qualified_name,
+                "file": relpath,
+                "line": start_line,
+                "params": [{"name": n, "type": t} for n, t in params],
+                "param_count": len(params),
+                "return_type": return_type,
+                "masked_body": body_masked,
+                "raw_body": body_raw,
+                "guards": _lean_guard_features(body_masked, return_type),
+                "is_constant": is_constant,
+                "int_value": int_val,
+            }
+            if is_constant:
+                constants[short_name] = entry
+            defs.append(entry)
+            idx = scan
+
+    return defs, constants
+
+
+def _param_types_compatible(rust_ty: str, lean_ty: str) -> bool:
+    """Return True if a Rust core parameter type is structurally compatible with a Lean 4 type."""
+    r = re.sub(r"^&(?:mut\s+)?", "", (rust_ty or "").strip())
+    l = (lean_ty or "").strip()
+    if not r or not l:
+        return True
+    if r == "bool":
+        return l in {"Bool", "Prop"}
+    if r in _RUST_INT_TYPES:
+        return (
+            l in _LEAN_NUMERIC_TYPES
+            or l.startswith("Scalar")
+            or l.startswith("UScalar")
+            or l.startswith("IScalar")
+        )
+    # Non-primitive struct/enum types: reject obvious primitive mismatch with Bool/Nat only if clearly wrong
+    return True
+
+
+def check_aeneas_refinement(
+    ir: ProgramIR,
+    core_crate_files: Dict[str, str],
+    extracted_lean_files: Dict[str, str],
+) -> Dict[str, Any]:
+    """Check structural refinement & soundness hygiene between pure-Rust core and Aeneas Lean 4 files."""
+    core_sha = _bundle_sha256(core_crate_files)
+    extracted_sha = _bundle_sha256(extracted_lean_files)
+
+    core_fns = _parse_core_rust_functions(ir, core_crate_files)
+    lean_defs, lean_constants = _parse_extracted_lean_defs(extracted_lean_files)
+    forbidden_hits = _find_forbidden_lean_markers(extracted_lean_files)
+
+    core_names = {fn["name"] for fn in core_fns}
+    # Index Lean defs by short name (preferring non-constant definitions)
+    lean_by_short: Dict[str, Dict[str, Any]] = {}
+    for ld in lean_defs:
+        sname = ld["name"]
+        if sname not in lean_by_short or (lean_by_short[sname]["is_constant"] and not ld["is_constant"]):
+            lean_by_short[sname] = ld
+
+    matched_functions: List[str] = []
+    matched_details: List[Dict[str, Any]] = []
+    unmatched_core_functions: List[str] = []
+    drift_reasons: List[str] = []
+
+    for hit in forbidden_hits:
+        drift_reasons.append(
+            f"forbidden Lean construct '{hit['marker']}' in {hit['file']}:{hit['line']}"
+        )
+
+    if not extracted_lean_files:
+        drift_reasons.append("no extracted Lean 4 files were provided")
+
+    if not core_fns:
+        drift_reasons.append("no pure-Rust core functions found to match against extracted Lean 4")
+
+    for rfn in core_fns:
+        rname = rfn["name"]
+        lfn = lean_by_short.get(rname)
+        if lfn is None:
+            unmatched_core_functions.append(rname)
+            drift_reasons.append(
+                f"missing extracted Lean 4 definition for pure-Rust core function '{rname}'"
+            )
+            continue
+
+        arity_match = rfn["param_count"] == lfn["param_count"]
+        type_issues: List[str] = []
+        if not arity_match:
+            drift_reasons.append(
+                f"parameter arity mismatch for '{rname}': Rust core has {rfn['param_count']} "
+                f"param(s), extracted Lean '{lfn['qualified_name']}' has {lfn['param_count']} param(s)"
+            )
+        else:
+            for idx_p, (rp, lp) in enumerate(zip(rfn["params"], lfn["params"])):
+                if not _param_types_compatible(rp["type"], lp["type"]):
+                    msg = (
+                        f"incompatible type for parameter #{idx_p + 1} of '{rname}': "
+                        f"Rust `{rp['type']}` vs Lean `{lp['type']}`"
+                    )
+                    type_issues.append(msg)
+                    drift_reasons.append(msg)
+
+        if rfn["guards"]["returns_fallible"] and not lfn["guards"]["returns_fallible"]:
+            drift_reasons.append(
+                f"return fallibility mismatch for '{rname}': Rust returns `{rfn['return_type']}` "
+                f"but extracted Lean '{lfn['qualified_name']}' returns `{lfn['return_type'] or 'non-fallible'}`"
+            )
+
+        matched_functions.append(rname)
+        matched_details.append({
+            "name": rname,
+            "lean_name": lfn["qualified_name"],
+            "lean_file": lfn["file"],
+            "rust_arity": rfn["param_count"],
+            "lean_arity": lfn["param_count"],
+            "arity_match": arity_match,
+            "rust_params": rfn["params"],
+            "lean_params": lfn["params"],
+            "rust_return_type": rfn["return_type"],
+            "lean_return_type": lfn["return_type"],
+            "rust_guards": rfn["guards"],
+            "lean_guards": lfn["guards"],
+            "type_issues": type_issues,
+        })
+
+    unmatched_lean_functions: List[str] = []
+    for ld in lean_defs:
+        if ld["name"] in core_names:
+            continue
+        if ld["is_constant"]:
+            continue
+        unmatched_lean_functions.append(ld["qualified_name"])
+
+    lean_fn_summaries = [
+        {
+            "name": ld["name"],
+            "qualified_name": ld["qualified_name"],
+            "file": ld["file"],
+            "line": ld["line"],
+            "param_count": ld["param_count"],
+            "params": ld["params"],
+            "return_type": ld["return_type"],
+        }
+        for ld in lean_defs
+        if not ld["is_constant"]
+    ]
+
+    return {
+        "core_crate_sha256": core_sha,
+        "extracted_lean_sha256": extracted_sha,
+        "core_functions": core_fns,
+        "lean_functions": lean_fn_summaries,
+        "lean_constants": sorted(lean_constants.keys()),
+        "matched_functions": matched_functions,
+        "matched_details": matched_details,
+        "unmatched_core_functions": unmatched_core_functions,
+        "unmatched_lean_functions": unmatched_lean_functions,
+        "forbidden_lean_markers": forbidden_hits,
+        "drift_reasons": drift_reasons,
+        "drift_detected": bool(drift_reasons),
+    }
+
+
+def _normalize_contract_dict(item: Any) -> Dict[str, Any]:
+    if isinstance(item, FunctionContract):
+        return item.to_dict()
+    if isinstance(item, dict):
+        return item
+    return {}
+
+
+def _clauses_from_contract_dict(cdict: Dict[str, Any], key: str) -> List[ContractClause]:
+    out: List[ContractClause] = []
+    for raw in cdict.get(key) or []:
+        if isinstance(raw, ContractClause):
+            out.append(raw)
+        elif isinstance(raw, dict) and raw.get("expr"):
+            out.append(
+                ContractClause(
+                    kind=str(raw.get("kind", key.rstrip("s"))),
+                    expr=str(raw.get("expr", "")),
+                    file=str(raw.get("file", "")),
+                    line=int(raw.get("line", 0) or 0),
+                    raw=str(raw.get("raw", raw.get("expr", ""))),
+                )
+            )
+    return out
+
+
+def _match_contract_for_function(
+    fn_name: str, contracts_by_name: Dict[str, Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    if fn_name in contracts_by_name:
+        return contracts_by_name[fn_name]
+    if fn_name.endswith("_core"):
+        base = fn_name[: -len("_core")]
+        if base in contracts_by_name:
+            return contracts_by_name[base]
+    return None
+
+
+def _referenced_lean_constants(
+    body: str, constants: Dict[str, Dict[str, Any]]
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Return `(short_name, const_entry)` for constants referenced in `body`."""
+    found: List[Tuple[str, Dict[str, Any]]] = []
+    for cname, entry in sorted(constants.items()):
+        if re.search(rf"\b{re.escape(cname)}\b", body):
+            found.append((cname, entry))
+    return found
+
+
+def _extract_bounds_from_lean_body(
+    body: str, constants: Dict[str, Dict[str, Any]]
+) -> Optional[Tuple[int, int]]:
+    """Infer inclusive `(lo, hi)` numeric bounds from a Lean 4 guard expression."""
+    resolved = body
+    for cname, entry in constants.items():
+        if entry.get("int_value") is not None:
+            resolved = re.sub(rf"\b{re.escape(cname)}\b", str(entry["int_value"]), resolved)
+
+    num = r"\d+"
+    var = r"[A-Za-z_][A-Za-z0-9_']*"
+    lo: Optional[int] = None
+    hi: Optional[int] = None
+
+    m_lo1 = re.search(rf"\b({num})\s*(?:<=|≤)\s*({var})\b", resolved)
+    m_lo2 = re.search(rf"\b({var})\s*(?:>=|≥)\s*({num})\b", resolved)
+    if m_lo1:
+        lo = int(m_lo1.group(1))
+    elif m_lo2:
+        lo = int(m_lo2.group(2))
+
+    m_hi1 = re.search(rf"\b({var})\s*(?:<=|≤)\s*({num})\b", resolved)
+    m_hi2 = re.search(rf"\b({num})\s*(?:>=|≥)\s*({var})\b", resolved)
+    if m_hi1:
+        hi = int(m_hi1.group(2))
+    elif m_hi2:
+        hi = int(m_hi2.group(1))
+
+    if lo is not None and hi is not None and lo <= hi:
+        return lo, hi
+    return None
+
+
+def _is_nat_type(ty: str) -> bool:
+    return (ty or "").strip() in {"Nat", ""}
+
+
+def _is_option_nat_return(ret_ty: str) -> bool:
+    norm = " ".join((ret_ty or "").split())
+    return norm in {"Option Nat", "Option (Nat)"}
+
+
+def _is_option_nat_pair_return(ret_ty: str) -> bool:
+    norm = " ".join((ret_ty or "").split())
+    return norm in {"Option (Nat × Nat)", "Option (Prod Nat Nat)"}
+
+
+def _emit_bool_norm_lines(body: str) -> List[str]:
+    if re.search(r"==|!=|&&|\|\|", body):
+        return [
+            "  all_goals (try simp only [beq_iff_eq, bne_iff_ne, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at *)"
+        ]
+    return []
+
+
+def _synthesize_proofs_for_lean_fn(
+    lf: Dict[str, Any],
+    contract: Optional[Dict[str, Any]],
+    constants: Dict[str, Dict[str, Any]],
+    proof_ns: str,
+) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Emit Lean 4 theorems directly bound to an extracted Lean function `lf`."""
+    short = lf["name"]
+    safe_fn = sanitize_lean_ident(short)
+    qref = f"Extracted.{lf['qualified_name']}"
+    params = lf["params"]
+    arity = lf["param_count"]
+    ret_ty = lf["return_type"]
+    body = lf["masked_body"]
+    lower = short.lower()
+
+    ref_consts = _referenced_lean_constants(body, constants)
+    const_qrefs = [f"Extracted.{entry['qualified_name']}" for _, entry in ref_consts]
+    const_simp_all = (
+        [f"  all_goals (try dsimp only [{', '.join(const_qrefs)}] at *)"] if const_qrefs else []
+    )
+    const_simp_goal = (
+        [f"  dsimp only [{', '.join(const_qrefs)}]"] if const_qrefs else []
+    )
+    bool_norm = _emit_bool_norm_lines(body)
+
+    req_clauses = _clauses_from_contract_dict(contract, "requires") if contract else []
+    ens_clauses = _clauses_from_contract_dict(contract, "ensures") if contract else []
+    inv_clauses = _clauses_from_contract_dict(contract, "invariants") if contract else []
+
+    has_contract_sub = _find_balance_sub_clause(ens_clauses) is not None
+    contract_bounds_info = (
+        _extract_contract_bounds_with_clause(ens_clauses)
+        or _extract_contract_bounds_with_clause(inv_clauses)
+        or _extract_contract_bounds_with_clause(req_clauses)
+    )
+    has_contract_add = any(
+        re.search(r"(?<![!<>=])==(?!=)[^;]*\+", cl.expr) for cl in ens_clauses
+    )
+
+    lines: List[str] = []
+    theorems: List[Tuple[str, str]] = []  # (full_qualified_theorem_name, conclusion)
+
+    # ------------------------------------------------------------------
+    # Pattern 1: 2-arg (balance, amount : Nat) -> Option Nat withdrawal
+    # ------------------------------------------------------------------
+    if (
+        arity == 2
+        and all(_is_nat_type(p["type"]) for p in params)
+        and _is_option_nat_return(ret_ty)
+        and (
+            "withdraw" in lower
+            or "debit" in lower
+            or has_contract_sub
+            or ("-" in body and "some" in body)
+        )
+    ):
+        t1 = f"{safe_fn}_no_underflow_and_conserves"
+        lines.extend([
+            f"theorem {t1} (balance amount out : Nat)",
+            f"    (h : {qref} balance amount = some out) :",
+            "    amount ≤ balance ∧ out = balance - amount ∧ out + amount = balance ∧ out ≤ balance := by",
+            f"  unfold {qref} at h",
+            "  repeat (any_goals (first | split at h | cases h))",
+            *const_simp_all,
+            *bool_norm,
+            "  all_goals omega",
+            "",
+            f"#print axioms {t1}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t1}",
+            f"Aeneas-extracted `{short}` never underflows, preserves `out = balance - amount`, and conserves balance (`out + amount = balance`)",
+        ))
+
+        checks_eq_zero = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*(?:=|==)\s*0\b", body))
+        checks_pos = bool(re.search(r"\b0\s*<|\b[A-Za-z_][A-Za-z0-9_]*\s*>\s*0\b", body))
+        t2 = f"{safe_fn}_total_progress"
+        if checks_eq_zero:
+            lines.extend([
+                f"theorem {t2} (balance amount : Nat)",
+                "    (hpos : 0 < amount) (hle : amount ≤ balance) :",
+                f"    {qref} balance amount = some (balance - amount) := by",
+                f"  unfold {qref}",
+                *const_simp_goal,
+                "  have hne : amount ≠ 0 := Nat.ne_of_gt hpos",
+                "  simp [hne, hle]",
+                "",
+                f"#print axioms {t2}",
+                "",
+            ])
+        elif checks_pos:
+            lines.extend([
+                f"theorem {t2} (balance amount : Nat)",
+                "    (hpos : 0 < amount) (hle : amount ≤ balance) :",
+                f"    {qref} balance amount = some (balance - amount) := by",
+                f"  unfold {qref}",
+                *const_simp_goal,
+                "  simp [hpos, hle]",
+                "",
+                f"#print axioms {t2}",
+                "",
+            ])
+        else:
+            lines.extend([
+                f"theorem {t2} (balance amount : Nat)",
+                "    (hle : amount ≤ balance) :",
+                f"    {qref} balance amount = some (balance - amount) := by",
+                f"  unfold {qref}",
+                *const_simp_goal,
+                "  simp [hle]",
+                "",
+                f"#print axioms {t2}",
+                "",
+            ])
+        theorems.append((
+            f"{proof_ns}.{t2}",
+            f"Non-vacuous progress for Aeneas-extracted `{short}`: every eligible withdrawal succeeds",
+        ))
+        return lines, theorems
+
+    # ------------------------------------------------------------------
+    # Pattern 2: 2-arg (balance, amount : Nat) -> Option Nat deposit / checked add
+    # ------------------------------------------------------------------
+    if (
+        arity == 2
+        and all(_is_nat_type(p["type"]) for p in params)
+        and _is_option_nat_return(ret_ty)
+        and (
+            "deposit" in lower
+            or "credit" in lower
+            or has_contract_add
+            or ("+" in body and "some" in body)
+        )
+    ):
+        u64_const = next(
+            (f"Extracted.{entry['qualified_name']}" for cname, entry in ref_consts if "MAX" in cname),
+            None,
+        )
+        checks_eq_zero = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*(?:=|==)\s*0\b", body))
+        checks_pos = bool(re.search(r"\b0\s*<|\b[A-Za-z_][A-Za-z0-9_]*\s*>\s*0\b", body))
+        has_zero_check = checks_eq_zero or checks_pos
+
+        t1 = f"{safe_fn}_exact_addition_and_monotonic"
+        goal_parts = ["out = balance + amount", "balance ≤ out"]
+        if has_zero_check:
+            goal_parts.append("0 < amount")
+        if u64_const:
+            goal_parts.append(f"out ≤ {u64_const}")
+        goal_prop = " ∧ ".join(goal_parts)
+        lines.extend([
+            f"theorem {t1} (balance amount out : Nat)",
+            f"    (h : {qref} balance amount = some out) :",
+            f"    {goal_prop} := by",
+            f"  unfold {qref} at h",
+            "  repeat (any_goals (first | split at h | cases h))",
+            *const_simp_all,
+            *bool_norm,
+            "  all_goals omega",
+            "",
+            f"#print axioms {t1}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t1}",
+            f"Aeneas-extracted `{short}` preserves exact addition (`out = balance + amount`), monotonicity (`balance ≤ out`), and overflow safety",
+        ))
+
+        t2 = f"{safe_fn}_total_progress"
+        binders = ["(balance amount : Nat)"]
+        simp_terms: List[str] = []
+        prep_lines: List[str] = []
+        if checks_eq_zero:
+            binders.append("(hpos : 0 < amount)")
+            prep_lines.append("  have hne : amount ≠ 0 := Nat.ne_of_gt hpos")
+            simp_terms.append("hne")
+        elif checks_pos:
+            binders.append("(hpos : 0 < amount)")
+            simp_terms.append("hpos")
+        if u64_const:
+            binders.append(f"(hcap : balance + amount ≤ {u64_const})")
+            simp_terms.append("hcap")
+        lines.extend([
+            f"theorem {t2} {' '.join(binders)} :",
+            f"    {qref} balance amount = some (balance + amount) := by",
+            f"  unfold {qref}",
+            *prep_lines,
+            f"  simp [{', '.join(simp_terms)}]" if simp_terms else "  rfl",
+            "",
+            f"#print axioms {t2}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t2}",
+            f"Non-vacuous progress for Aeneas-extracted `{short}`: every eligible in-bound deposit succeeds",
+        ))
+        return lines, theorems
+
+    # ------------------------------------------------------------------
+    # Pattern 3: 1-arg (next_limit : Nat) -> Option Nat bounded limit update
+    # ------------------------------------------------------------------
+    if (
+        arity == 1
+        and _is_nat_type(params[0]["type"])
+        and _is_option_nat_return(ret_ty)
+        and (
+            contract_bounds_info is not None
+            or "limit" in lower
+            or "bound" in lower
+            or lf["guards"]["has_range_guard"]
+        )
+    ):
+        if contract_bounds_info is not None:
+            lo, hi = contract_bounds_info[0], contract_bounds_info[1]
+        else:
+            inferred = _extract_bounds_from_lean_body(body, constants)
+            lo, hi = inferred if inferred is not None else (1, 10000)
+
+        t1 = f"{safe_fn}_enforces_bounds"
+        lines.extend([
+            f"theorem {t1} (next_limit out : Nat)",
+            f"    (h : {qref} next_limit = some out) :",
+            f"    out = next_limit ∧ {lo} ≤ out ∧ out ≤ {hi} := by",
+            f"  unfold {qref} at h",
+            "  repeat (any_goals (first | split at h | cases h))",
+            *const_simp_all,
+            *bool_norm,
+            "  all_goals omega",
+            "",
+            f"#print axioms {t1}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t1}",
+            f"Aeneas-extracted `{short}` enforces inclusive bounds [{lo}, {hi}] and returns exact requested limit",
+        ))
+
+        t2 = f"{safe_fn}_total_progress"
+        lines.extend([
+            f"theorem {t2} (next_limit : Nat)",
+            f"    (hlo : {lo} ≤ next_limit) (hhi : next_limit ≤ {hi}) :",
+            f"    {qref} next_limit = some next_limit := by",
+            f"  unfold {qref}",
+            *const_simp_goal,
+            "  simp [hlo, hhi]",
+            "",
+            f"#print axioms {t2}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t2}",
+            f"Non-vacuous progress for Aeneas-extracted `{short}`: every value in [{lo}, {hi}] succeeds",
+        ))
+        return lines, theorems
+
+    # ------------------------------------------------------------------
+    # Pattern 4: 3-arg (balance, amount, fee : Nat) -> Option Nat withdrawal with fee
+    # ------------------------------------------------------------------
+    if (
+        arity == 3
+        and all(_is_nat_type(p["type"]) for p in params)
+        and _is_option_nat_return(ret_ty)
+        and ("withdraw" in lower or ("-" in body and "+" in body and "some" in body))
+    ):
+        t1 = f"{safe_fn}_no_underflow_and_conserves"
+        lines.extend([
+            f"theorem {t1} (balance amount fee out : Nat)",
+            f"    (h : {qref} balance amount fee = some out) :",
+            "    amount + fee ≤ balance ∧ out + amount + fee = balance ∧ out ≤ balance := by",
+            f"  unfold {qref} at h",
+            "  dsimp at h",
+            "  repeat (any_goals (first | split at h | cases h))",
+            *const_simp_all,
+            *bool_norm,
+            "  all_goals omega",
+            "",
+            f"#print axioms {t1}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t1}",
+            f"Aeneas-extracted `{short}` prevents underflow and conserves `out + amount + fee = balance`",
+        ))
+        return lines, theorems
+
+    # ------------------------------------------------------------------
+    # Pattern 5: 3-arg or 4-arg transfer -> Option (Nat × Nat) conservation
+    # ------------------------------------------------------------------
+    if (
+        arity == 3
+        and all(_is_nat_type(p["type"]) for p in params)
+        and _is_option_nat_pair_return(ret_ty)
+    ):
+        t1 = f"{safe_fn}_conserves_total"
+        lines.extend([
+            f"theorem {t1} (fromBal toBal amt from' to' : Nat)",
+            f"    (h : {qref} fromBal toBal amt = some (from', to')) :",
+            "    amt ≤ fromBal ∧ from' + to' = fromBal + toBal := by",
+            f"  unfold {qref} at h",
+            "  repeat (any_goals (first | split at h | cases h))",
+            *const_simp_all,
+            *bool_norm,
+            "  all_goals omega",
+            "",
+            f"#print axioms {t1}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t1}",
+            f"Aeneas-extracted `{short}` strictly conserves total balance (`from' + to' = fromBal + toBal`)",
+        ))
+        return lines, theorems
+
+    if (
+        arity == 4
+        and params[0]["type"].strip() == "Bool"
+        and all(_is_nat_type(p["type"]) for p in params[1:])
+        and _is_option_nat_pair_return(ret_ty)
+    ):
+        t1 = f"{safe_fn}_conserves_total"
+        lines.extend([
+            f"theorem {t1} (same : Bool) (fromBal toBal amt from' to' : Nat)",
+            f"    (h : {qref} same fromBal toBal amt = some (from', to')) :",
+            "    same = false ∧ from' + to' = fromBal + toBal := by",
+            f"  unfold {qref} at h",
+            "  repeat (any_goals (first | split at h | cases h))",
+            *const_simp_all,
+            *bool_norm,
+            "  all_goals (try simp_all)",
+            "  all_goals omega",
+            "",
+            f"#print axioms {t1}",
+            "",
+        ])
+        theorems.append((
+            f"{proof_ns}.{t1}",
+            f"Aeneas-extracted `{short}` rejects self-aliasing and conserves total balance (`from' + to' = fromBal + toBal`)",
+        ))
+        return lines, theorems
+
+    # ------------------------------------------------------------------
+    # Pattern 6: Generic pure function determinism + totality binding
+    # ------------------------------------------------------------------
+    binder_parts: List[str] = []
+    arg_names: List[str] = []
+    for idx_p, p in enumerate(params):
+        pname = sanitize_lean_ident(p["name"] or f"arg_{idx_p}")
+        pty = p["type"].strip() or "Nat"
+        binder_parts.append(f"({pname} : {pty})")
+        arg_names.append(pname)
+    ret_expr = ret_ty.strip() or "Nat"
+    call_expr = f"{qref} {' '.join(arg_names)}" if arg_names else qref
+    binders_str = " ".join(binder_parts)
+
+    t_det = f"{safe_fn}_functional_determinism"
+    lines.extend([
+        f"theorem {t_det} {binders_str} (r1 r2 : {ret_expr})",
+        f"    (h1 : {call_expr} = r1) (h2 : {call_expr} = r2) : r1 = r2 := by",
+        "  rw [← h1, ← h2]",
+        "",
+        f"#print axioms {t_det}",
+        "",
+    ])
+    theorems.append((
+        f"{proof_ns}.{t_det}",
+        f"Aeneas-extracted `{short}` is total and functionally deterministic in the Lean 4 kernel",
+    ))
+    return lines, theorems
+
+
+def generate_aeneas_contract_proofs(
+    ir: ProgramIR,
+    contracts: Sequence[Any],
+    extracted_lean_files: Dict[str, str],
+    *,
+    module_name: str = "LeanCatAeneasProofs",
+) -> Dict[str, Any]:
+    """Synthesize a self-contained Lean 4 proof module directly bound to Aeneas-extracted definitions."""
+    if not extracted_lean_files:
+        raise ValueError("extracted_lean_files must contain at least one .lean file")
+    if not module_name or not _VALID_MODULE_NAME_RE.fullmatch(module_name):
+        raise ValueError(f"invalid Lean module_name: {module_name!r}")
+
+    forbidden_hits = _find_forbidden_lean_markers(extracted_lean_files)
+    if forbidden_hits:
+        first = forbidden_hits[0]
+        raise ValueError(
+            f"extracted Lean file {first['file']}:{first['line']} contains forbidden construct: {first['marker']}"
+        )
+
+    extracted_sha = _bundle_sha256(extracted_lean_files)
+    lean_defs, lean_constants = _parse_extracted_lean_defs(extracted_lean_files)
+
+    contracts_by_name: Dict[str, Dict[str, Any]] = {}
+    for item in contracts or []:
+        cdict = _normalize_contract_dict(item)
+        tname = str(cdict.get("target_name", "")).strip()
+        if tname:
+            contracts_by_name[tname] = cdict
+
+    # Prefer pure-Rust core functions present in IR if available, otherwise all non-constant extracted defs
+    ready_names = {fn["name"] for fn in analyze_aeneas_readiness(ir)["ready_functions"]}
+    candidate_defs = [ld for ld in lean_defs if not ld["is_constant"]]
+    if ready_names:
+        matched_defs = [ld for ld in candidate_defs if ld["name"] in ready_names]
+        if matched_defs:
+            candidate_defs = matched_defs
+
+    if not candidate_defs:
+        raise ValueError("no verifiable function definitions found in extracted Lean files")
+
+    proof_ns = f"{module_name}.Proofs"
+    source_lines: List[str] = [
+        "-- Auto-generated by LEAN CAT Aeneas Implementation Proof Bridge.",
+        f"-- Extracted Lean SHA-256: {extracted_sha}",
+        "-- All theorems are bound directly to the Aeneas-extracted Lean 4 definitions below.",
+        "",
+        f"namespace {module_name}",
+        "namespace Extracted",
+        "",
+    ]
+
+    for relpath in sorted(extracted_lean_files.keys()):
+        source_lines.append(f"-- === Extracted file: {relpath} ===")
+        source_lines.append(extracted_lean_files[relpath].rstrip())
+        source_lines.append("")
+
+    source_lines.extend([
+        "end Extracted",
+        "",
+        "namespace Proofs",
+        "",
+    ])
+
+    theorems: List[str] = []
+    theorem_details: List[Tuple[str, str]] = []
+    bound_functions: List[str] = []
+
+    for lf in candidate_defs:
+        contract = _match_contract_for_function(lf["name"], contracts_by_name)
+        fn_lines, fn_theorems = _synthesize_proofs_for_lean_fn(
+            lf, contract, lean_constants, proof_ns
+        )
+        source_lines.extend(fn_lines)
+        bound_functions.append(lf["qualified_name"])
+        for thm_name, thm_desc in fn_theorems:
+            theorems.append(thm_name)
+            theorem_details.append((thm_name, thm_desc))
+
+    source_lines.extend([
+        "end Proofs",
+        f"end {module_name}",
+        "",
+    ])
+
+    lean_source = "\n".join(source_lines)
+    return {
+        "lean_source": lean_source,
+        "theorems": theorems,
+        "theorem_details": theorem_details,
+        "bound_functions": bound_functions,
+        "extracted_lean_sha256": extracted_sha,
+    }
+
+
+def _detect_lean_toolchain_label() -> str:
+    try:
+        from leancat.verify import find_lean_command
+
+        _, label = find_lean_command()
+        return label
+    except Exception:
+        return "unavailable"
+
+
+def verify_aeneas_implementation(
+    target_path: Path,
+    *,
+    extracted_lean_dir: Optional[Path] = None,
+    out_dir: Optional[Path] = None,
+    verdict_out: Optional[Path] = None,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """End-to-end verification of `/// @leancat` contracts against Aeneas-extracted Rust core Lean 4."""
+    from leancat.verify import audit_lean_source_safety, find_lean_command, parse_axiom_output
+
+    target = Path(target_path)
+    _reject_symlink_path(target)
+    if extracted_lean_dir is not None:
+        _reject_symlink_path(Path(extracted_lean_dir))
+    if out_dir is not None:
+        _reject_symlink_path(Path(out_dir))
+    if verdict_out is not None:
+        _reject_symlink_path(Path(verdict_out))
+        if not overwrite and Path(verdict_out).exists():
+            raise FileExistsError(f"verdict_out already exists (pass overwrite=True): {verdict_out}")
+
+    ws = ingest_target([str(target)])
+    tmp_root: Optional[Path] = None
+    try:
+        if not ws.rust_files:
+            raise ValueError(f"no Rust (.rs) source files found in {target}")
+
+        source_sha256 = _bundle_sha256(ws.rust_files)
+        ir = parse_program_ir(ws.rust_files)
+        parsed_contracts = parse_leancat_contracts(ir)
+        contract_dicts = [c.to_dict() for c in parsed_contracts]
+
+        if out_dir is not None:
+            out_base = Path(out_dir)
+            _reject_symlink_path(out_base)
+            out_base.mkdir(parents=True, exist_ok=True)
+            _reject_symlink_path(out_base)
+            core_crate_dir = out_base / "core_crate"
+        else:
+            tmp_root = Path(tempfile.mkdtemp(prefix="leancat-aeneas-impl-"))
+            core_crate_dir = tmp_root / "core_crate"
+
+        export_info = export_aeneas_crate(
+            ir, core_crate_dir, crate_name=_sanitize_crate_name(ws.name)
+        )
+        core_crate_files: Dict[str, str] = {}
+        for rel in export_info["files"]:
+            text, _ = _read_regular_utf8_nosymlink(core_crate_dir / rel)
+            core_crate_files[rel] = text
+        core_crate_sha256 = _bundle_sha256(core_crate_files)
+
+        def _finalize_verdict(res: Dict[str, Any]) -> Dict[str, Any]:
+            receipt_text = render_verdict_axioms(res)
+            res["verdict_axioms_text"] = receipt_text
+            if verdict_out is not None:
+                written = write_verdict_axioms(
+                    receipt_text, Path(verdict_out), overwrite=overwrite
+                )
+                res["verdict_axioms_path"] = str(written)
+            else:
+                res["verdict_axioms_path"] = None
+            return res
+
+        # Resolve extracted `.lean` files from explicit dir or live charon+aeneas toolchain
+        if extracted_lean_dir is not None:
+            extracted_lean_files = _load_extracted_lean_dir(Path(extracted_lean_dir))
+        else:
+            toolchain = detect_aeneas_toolchain()
+            if not toolchain["ready_for_extraction"]:
+                unavailable_result: Dict[str, Any] = {
+                    "format": AENEAS_IMPL_VERIFY_FORMAT,
+                    "status": "toolchain_unavailable",
+                    "verdict": "FAILED",
+                    "implementation_link": "abstract_model_synthesized_from_ir",
+                    "source_sha256": source_sha256,
+                    "core_crate_sha256": core_crate_sha256,
+                    "extracted_lean_sha256": "",
+                    "lean_toolchain": _detect_lean_toolchain_label(),
+                    "refinement": None,
+                    "results": [],
+                    "next_steps": [
+                        "Install Charon + Aeneas so `charon`, `aeneas`, and `cargo` are available on PATH, OR",
+                        "Pass `extracted_lean_dir` (`--extracted-lean-dir <dir>`) pointing to pre-extracted Aeneas `.lean` files.",
+                    ],
+                    "verdict_axioms_text": "",
+                    "verdict_axioms_path": None,
+                }
+                return _finalize_verdict(unavailable_result)
+
+            live_lean_dir = (
+                (Path(out_dir) / "extracted_lean")
+                if out_dir is not None
+                else (tmp_root / "extracted_lean")  # type: ignore[operator]
+            )
+            run_aeneas_extraction(core_crate_dir, live_lean_dir)
+            extracted_lean_files = _load_extracted_lean_dir(live_lean_dir)
+
+        # Check refinement alignment & soundness hygiene
+        refinement = check_aeneas_refinement(ir, core_crate_files, extracted_lean_files)
+        extracted_lean_sha256 = refinement["extracted_lean_sha256"]
+        core_crate_sha256 = refinement["core_crate_sha256"]
+
+        if refinement["drift_detected"]:
+            drift_result: Dict[str, Any] = {
+                "format": AENEAS_IMPL_VERIFY_FORMAT,
+                "status": "refinement_drift_detected",
+                "verdict": "FAILED",
+                "implementation_link": "refinement_drift_detected",
+                "source_sha256": source_sha256,
+                "core_crate_sha256": core_crate_sha256,
+                "extracted_lean_sha256": extracted_lean_sha256,
+                "lean_toolchain": _detect_lean_toolchain_label(),
+                "refinement": refinement,
+                "results": [],
+                "verdict_axioms_text": "",
+                "verdict_axioms_path": None,
+            }
+            return _finalize_verdict(drift_result)
+
+        # Synthesize proof verification module directly bound to extracted Lean definitions
+        proof_bundle = generate_aeneas_contract_proofs(
+            ir, contract_dicts, extracted_lean_files
+        )
+        lean_source = proof_bundle["lean_source"]
+        audit_lean_source_safety(lean_source)
+        lean_model_sha256 = digest(lean_source.encode("utf-8"))
+
+        try:
+            lean_cmd, toolchain_label = find_lean_command()
+        except ValueError as exc:
+            no_lean_result: Dict[str, Any] = {
+                "format": AENEAS_IMPL_VERIFY_FORMAT,
+                "status": "toolchain_unavailable",
+                "verdict": "FAILED",
+                "implementation_link": "abstract_model_synthesized_from_ir",
+                "source_sha256": source_sha256,
+                "core_crate_sha256": core_crate_sha256,
+                "extracted_lean_sha256": extracted_lean_sha256,
+                "lean_model_sha256": lean_model_sha256,
+                "lean_toolchain": "unavailable",
+                "refinement": refinement,
+                "results": [],
+                "error": str(exc),
+                "next_steps": [
+                    "Install Lean 4 via elan so `lean -DwarningAsError=true` can typecheck the Aeneas implementation proof module."
+                ],
+                "verdict_axioms_text": "",
+                "verdict_axioms_path": None,
+            }
+            return _finalize_verdict(no_lean_result)
+
+        proof_file = (
+            (Path(out_dir) / "LeanCatAeneasProofs.lean")
+            if out_dir is not None
+            else (tmp_root / "LeanCatAeneasProofs.lean")  # type: ignore[operator]
+        )
+        _write_file_nosymlink(proof_file, lean_source)
+
+        env = _sanitized_subprocess_env()
+        checked = subprocess.run(
+            [*lean_cmd, str(proof_file)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=env,
+        )
+
+        if checked.returncode != 0:
+            raw_out = (checked.stderr or checked.stdout or "").strip().splitlines()
+            err_only = [ln for ln in raw_out if "error:" in ln or "warning:" in ln]
+            err_lines = err_only[:10] if err_only else raw_out[:10]
+            err_detail = scrub_secrets(" | ".join(err_lines))
+            failed_result: Dict[str, Any] = {
+                "format": AENEAS_IMPL_VERIFY_FORMAT,
+                "status": "failed",
+                "verdict": "FAILED",
+                "implementation_link": "aeneas_extracted_rust_implementation",
+                "source_sha256": source_sha256,
+                "core_crate_sha256": core_crate_sha256,
+                "extracted_lean_sha256": extracted_lean_sha256,
+                "lean_model_sha256": lean_model_sha256,
+                "lean_toolchain": toolchain_label,
+                "refinement": refinement,
+                "results": [],
+                "error": f"Lean 4 verification failed: {err_detail}",
+                "verdict_axioms_text": "",
+                "verdict_axioms_path": None,
+            }
+            return _finalize_verdict(failed_result)
+
+        axiom_map = parse_axiom_output(checked.stdout)
+        results: List[Dict[str, Any]] = []
+        axiom_violation: Optional[str] = None
+        for thm_name, thm_conclusion in proof_bundle["theorem_details"]:
+            if thm_name not in axiom_map:
+                axiom_violation = f"missing Lean #print axioms output for {thm_name}"
+                results.append({
+                    "theorem": thm_name,
+                    "status": "failed",
+                    "conclusion": axiom_violation,
+                    "axioms": [],
+                })
+                continue
+            used_axioms = axiom_map[thm_name]
+            unapproved = [
+                ax for ax in used_axioms if ax in FORBIDDEN_AXIOMS or ax not in ALLOWED_AXIOMS
+            ]
+            if unapproved:
+                axiom_violation = f"unapproved axioms in {thm_name}: {', '.join(unapproved)}"
+                results.append({
+                    "theorem": thm_name,
+                    "status": "failed",
+                    "conclusion": axiom_violation,
+                    "axioms": used_axioms,
+                })
+            else:
+                results.append({
+                    "theorem": thm_name,
+                    "status": "proved",
+                    "conclusion": thm_conclusion,
+                    "axioms": used_axioms,
+                })
+
+        if axiom_violation is not None:
+            viol_result: Dict[str, Any] = {
+                "format": AENEAS_IMPL_VERIFY_FORMAT,
+                "status": "failed",
+                "verdict": "FAILED",
+                "implementation_link": "aeneas_extracted_rust_implementation",
+                "source_sha256": source_sha256,
+                "core_crate_sha256": core_crate_sha256,
+                "extracted_lean_sha256": extracted_lean_sha256,
+                "lean_model_sha256": lean_model_sha256,
+                "lean_toolchain": toolchain_label,
+                "refinement": refinement,
+                "results": results,
+                "error": axiom_violation,
+                "verdict_axioms_text": "",
+                "verdict_axioms_path": None,
+            }
+            return _finalize_verdict(viol_result)
+
+        proved_result: Dict[str, Any] = {
+            "format": AENEAS_IMPL_VERIFY_FORMAT,
+            "status": "proved",
+            "verdict": "VERIFIED_NO_SORRY",
+            "implementation_link": "aeneas_extracted_rust_implementation",
+            "source_sha256": source_sha256,
+            "core_crate_sha256": core_crate_sha256,
+            "extracted_lean_sha256": extracted_lean_sha256,
+            "lean_model_sha256": lean_model_sha256,
+            "lean_toolchain": toolchain_label,
+            "refinement": refinement,
+            "bound_functions": proof_bundle["bound_functions"],
+            "results": results,
+            "verdict_axioms_text": "",
+            "verdict_axioms_path": None,
+        }
+        proved_result["verdict"] = classify_verdict(proved_result)
+        return _finalize_verdict(proved_result)
+    finally:
+        ws.cleanup()
+        if tmp_root is not None and tmp_root.exists():
+            shutil.rmtree(tmp_root, ignore_errors=True)
