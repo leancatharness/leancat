@@ -1,0 +1,1133 @@
+"""Terminal, Markdown, and SARIF 2.1.0 report renderers for LEAN CAT."""
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from typing import Any, Dict, List, Optional, Sequence
+
+from leancat import __version__
+from leancat.html_report import resolve_framework_label, resolve_readiness
+from leancat.terminal_ui import View, safe
+from leancat.verdict import classify_verdict
+
+SEV_TONES = {
+    "critical": "red",
+    "high": "red",
+    "medium": "amber",
+    "low": "blue",
+    "info": "gray",
+}
+
+READINESS_TONES = {
+    "BLOCK_MAINNET": "red",
+    "NEEDS_REMEDIATION": "amber",
+    "CONDITIONAL_PASS": "blue",
+    "PASS_STATIC_GATE": "green",
+}
+
+SARIF_LEVELS = {
+    "critical": "error",
+    "high": "error",
+    "medium": "warning",
+    "low": "note",
+    "info": "note",
+}
+
+
+def _strip_md_controls(value: Any) -> str:
+    """Replace Cc/Cf control and bidi characters with spaces for safe Markdown output."""
+    text = str(value or "")
+    return "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf") else ch
+        for ch in text
+    ).strip()
+
+
+def _md_prose(value: Any) -> str:
+    """Neutralize raw HTML angle brackets and control chars in untrusted Markdown prose."""
+    return _strip_md_controls(value).replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _md_code(value: Any, *, table_cell: bool = False) -> str:
+    """Wrap untrusted text in a CommonMark dynamic backtick code span."""
+    s = _strip_md_controls(value)
+    if table_cell:
+        s = s.replace("|", "\\|")
+    max_run = max((len(m.group(0)) for m in re.finditer(r"`+", s)), default=0)
+    fence = "`" * (max_run + 1)
+    if s and (s.startswith("`") or s.endswith("`") or (s.startswith(" ") and s.endswith(" ") and s.strip())):
+        return f"{fence} {s} {fence}"
+    return f"{fence}{s}{fence}"
+
+
+def _md_cell(value: Any) -> str:
+    """Sanitize text for safe inclusion in a Markdown table cell."""
+    return _md_prose(value).replace("|", "\\|")
+
+
+NATIVE_SOLANA_RULES = frozenset({"SOL-026", "SOL-027", "SOL-028", "SOL-029", "SOL-030", "SOL-031"})
+EXPLOIT_POSTMORTEM_RULES = frozenset({
+    "SOL-032", "SOL-033", "SOL-034", "SOL-035", "SOL-036",
+    "SOL-037", "SOL-038", "SOL-039", "SOL-040", "SOL-041",
+})
+
+
+def _format_loss_usd(val: Any) -> str:
+    if val is None or val == "":
+        return "N/A"
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        amount = float(val)
+        if amount <= 0:
+            return "N/A"
+        if amount >= 1_000_000_000:
+            return f"${amount / 1_000_000_000:.1f}B".replace(".0B", "B")
+        if amount >= 1_000_000:
+            return f"${amount / 1_000_000:.1f}M".replace(".0M", "M")
+        if amount >= 1_000:
+            return f"${amount / 1_000:.0f}K"
+        return f"${int(amount)}"
+    text = str(val).strip()
+    return text if text else "N/A"
+
+
+def _sarif_rule_tags(rule_id: str) -> List[str]:
+    upper = rule_id.upper()
+    if upper.startswith("CONTRACT-"):
+        return ["solana", "rust", "contract", "formal-verification", "security"]
+    if upper.startswith("LEAN-"):
+        return ["lean4", "formal-verification", "security"]
+    if upper in EXPLOIT_POSTMORTEM_RULES:
+        return ["solana", "rust", "exploit-postmortem", "security"]
+    if upper == "SOL-031":
+        return ["solana", "pinocchio", "native-solana", "rust", "security"]
+    if upper in NATIVE_SOLANA_RULES:
+        return ["solana", "native-solana", "rust", "security"]
+    return ["solana", "rust", "security"]
+
+
+def _sarif_rule_help(rule_id: str, category: str) -> str:
+    upper = rule_id.upper()
+    if upper.startswith("CONTRACT-"):
+        return (
+            f"LEAN CAT inline @leancat contract alignment rule {rule_id} ({category}). "
+            "Align the Rust/Anchor handler's signer, authority, bounds, arithmetic, or totality implementation with its declared /// @leancat contract."
+        )
+    if upper.startswith("LEAN-"):
+        return (
+            f"LEAN CAT Lean 4 formal-verification rule {rule_id} ({category}). "
+            "Review the flagged proof, axiom, or declaration to eliminate soundness or completeness gaps."
+        )
+    if upper in EXPLOIT_POSTMORTEM_RULES:
+        return (
+            f"LEAN CAT Solana historic exploit post-mortem rule {rule_id} ({category}). "
+            "Verify the flagged pattern against real-world Sealevel exploit root causes and enforce strict sysvar, root-of-trust, oracle, CPI, or bounds validation."
+        )
+    if upper in NATIVE_SOLANA_RULES:
+        return (
+            f"LEAN CAT Native Solana / Pinocchio security rule {rule_id} ({category}). "
+            "Enforce explicit signer, owner, writability, discriminator, bounds, and aliasing checks before mutating account data."
+        )
+    return (
+        f"LEAN CAT Solana/Rust security rule {rule_id} ({category}). "
+        "Review the flagged instruction, account constraint, or arithmetic path and enforce least-privilege validation."
+    )
+
+
+def render_sarif_report(audit_report: Dict[str, Any]) -> Dict[str, Any]:
+    """Render leancat.audit.v1 findings as SARIF 2.1.0 for GitHub Code Scanning."""
+    rules_list: List[Dict[str, Any]] = []
+    rule_index_by_id: Dict[str, int] = {}
+    results: List[Dict[str, Any]] = []
+
+    for f in audit_report.get("findings", []):
+        rule_id = str(f["rule_id"])
+        category = str(f.get("category") or rule_id)
+        if rule_id not in rule_index_by_id:
+            rule_index_by_id[rule_id] = len(rules_list)
+            rules_list.append({
+                "id": rule_id,
+                "name": category,
+                "shortDescription": {"text": category},
+                "help": {"text": _sarif_rule_help(rule_id, category)},
+                "properties": {"tags": _sarif_rule_tags(rule_id)},
+            })
+
+        evidence = f.get("evidence") or []
+        locations: List[Dict[str, Any]] = []
+        related_locations: List[Dict[str, Any]] = []
+
+        if evidence:
+            primary_ev = evidence[0]
+            primary_file = str(primary_ev["file"])
+            primary_line = max(1, int(primary_ev["line"]))
+            locations.append({
+                "physicalLocation": {
+                    "artifactLocation": {"uri": primary_file},
+                    "region": {"startLine": primary_line},
+                }
+            })
+            for rel_idx, ev in enumerate(evidence[1:], 1):
+                rel_file = str(ev["file"])
+                rel_line = max(1, int(ev["line"]))
+                rel_msg = str(ev.get("snippet") or f"Supporting evidence at {rel_file}:{rel_line}")
+                related_locations.append({
+                    "id": rel_idx,
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": rel_file},
+                        "region": {"startLine": rel_line},
+                    },
+                    "message": {"text": rel_msg},
+                })
+        else:
+            primary_file = ""
+            primary_line = 0
+
+        fp_seed = f"{rule_id}|{primary_file}|{primary_line}|{f.get('title', '')}".encode("utf-8")
+        fp_hash = hashlib.sha256(fp_seed).hexdigest()[:32]
+
+        result_entry: Dict[str, Any] = {
+            "ruleId": rule_id,
+            "ruleIndex": rule_index_by_id[rule_id],
+            "level": SARIF_LEVELS.get(f.get("severity", "medium"), "warning"),
+            "message": {
+                "text": (
+                    f"[{f['id']}] {f['title']} — {f['summary']} "
+                    f"Recommendation: {f['recommendation']}"
+                )
+            },
+            "locations": locations,
+            "partialFingerprints": {
+                "primaryLocationLineHash": fp_hash,
+            },
+            "properties": {
+                "leancat_id": f["id"],
+                "severity": f["severity"],
+                "confidence": f["confidence"],
+                "fv_recommendation": f["fv_recommendation"],
+            },
+        }
+        if related_locations:
+            result_entry["relatedLocations"] = related_locations
+        results.append(result_entry)
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "LEAN CAT",
+                        "version": __version__,
+                        "informationUri": "https://github.com/leancatharness/leancat",
+                        "rules": rules_list,
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+
+
+def render_markdown_report(
+    audit_report: Dict[str, Any],
+    fv_proposal: Optional[Dict[str, Any]] = None,
+    verify_result: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render a client-ready Markdown Audit & Formal Verification Dossier."""
+    target = audit_report["target"]
+    summary = audit_report["summary"]
+    by_sev = summary["by_severity"]
+    llm = audit_report.get("llm") or {}
+    lean_sum = audit_report.get("lean_summary") or {}
+    surface = audit_report.get("attack_surface")
+    roadmap = audit_report.get("remediation_roadmap")
+    readiness = resolve_readiness(audit_report)
+
+    langs = target.get("languages") or ["rust"]
+    stack_label = " + ".join(str(lang).upper() for lang in langs)
+    framework_label = resolve_framework_label(audit_report)
+    if framework_label and framework_label not in ("Rust", "Lean 4"):
+        stack_label += f" ({framework_label.upper()})"
+    if lean_sum.get("uses_lean_svm"):
+        stack_label += " (LEAN-SVM SOLANA)"
+
+    if llm.get("enabled"):
+        llm_parts = [f"auditor={llm.get('provider')}/{llm.get('model')}"]
+        if llm.get("skeptic_provider"):
+            sk_m = llm.get("skeptic_model") or ""
+            llm_parts.append(
+                f"skeptic={llm.get('skeptic_provider')}/{sk_m}"
+                if sk_m
+                else f"skeptic={llm.get('skeptic_provider')}"
+            )
+        if llm.get("agentic"):
+            llm_parts.append("agentic=enabled")
+        llm_desc = f"enabled ({_md_prose(', '.join(llm_parts))})"
+    else:
+        llm_desc = "offline deterministic static pass"
+
+    lines: List[str] = [
+        "# LEAN CAT — Security Audit & Formal Verification Report",
+        "",
+        f"- **Target:** {_md_code(target['name'])} ({_md_code(target['source_kind'])} · {_md_code(stack_label)})",
+        f"- **Origin:** {_md_code(target['origin'])}",
+    ]
+    if framework_label and framework_label != "Rust":
+        lines.append(f"- **Framework:** {_md_code(framework_label)}")
+    if target.get("commit_sha"):
+        lines.append(f"- **Commit SHA:** {_md_code(target['commit_sha'])}")
+    lines.extend([
+        f"- **Audit Readiness:** {_md_code(readiness['grade'])} (Risk Score: **{readiness['risk_score']}/100**)",
+        f"- **Audit Digest:** {_md_code(audit_report['audit_sha256'][:16])}",
+        f"- **Files Audited:** {len(audit_report['source_sha256'])}",
+        f"- **LLM Semantic Pass:** {llm_desc}",
+        f"- **Scope:** {_md_code(audit_report['scope'])}",
+        "",
+        "## 1. Executive Summary",
+        "",
+        f"> **Readiness Verdict:** {_md_code(readiness['grade'])} · **Risk Score:** `{readiness['risk_score']}/100`"
+        + (f" — {_md_prose(readiness['rationale'])}" if readiness.get("rationale") else ""),
+        "",
+        "| Critical | High | Medium | Low | Info | Total | Findings Flagged for Lean 4 |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        f"| {by_sev.get('critical', 0)} | {by_sev.get('high', 0)} | {by_sev.get('medium', 0)} | {by_sev.get('low', 0)} | {by_sev.get('info', 0)} | **{summary['total_findings']}** | **{summary['recommended_for_lean']}** |",
+        "",
+    ])
+
+    if int(lean_sum.get("lean_file_count", 0) or 0) > 0:
+        tc = lean_sum.get("toolchain") or "unpinned"
+        svm_tag = " · Lean-SVM Solana" if lean_sum.get("uses_lean_svm") else ""
+        lines.extend([
+            "### Lean 4 Codebase Metrics",
+            "",
+            "| Files | Theorems | `sorry` / `admit` | Custom Axioms | `partial def`s | Toolchain |",
+            "| :---: | :---: | :---: | :---: | :---: | :--- |",
+            f"| {lean_sum.get('lean_file_count', 0)} | {lean_sum.get('theorem_count', 0)} | {lean_sum.get('sorry_count', 0)} | {lean_sum.get('custom_axiom_count', 0)} | {lean_sum.get('partial_def_count', 0)} | {_md_code(tc, table_cell=True)}{svm_tag} |",
+            "",
+        ])
+
+    aeneas_readiness = audit_report.get("aeneas_readiness")
+    if isinstance(aeneas_readiness, dict) and int(aeneas_readiness.get("total_functions", 0) or 0) > 0:
+        ae_total = int(aeneas_readiness.get("total_functions", 0) or 0)
+        ae_ready = int(aeneas_readiness.get("ready_count", 0) or 0)
+        ae_refac = int(aeneas_readiness.get("refactorable_count", 0) or 0)
+        ae_incomp = int(aeneas_readiness.get("incompatible_count", 0) or 0)
+        lines.extend([
+            "### Aeneas Rust-to-Lean 4 Readiness",
+            "",
+            "| Rust Functions | Ready (Pure Rust) | Refactorable | Incompatible |",
+            "| :---: | :---: | :---: | :---: |",
+            f"| {ae_total} | **{ae_ready}** | {ae_refac} | {ae_incomp} |",
+            "",
+        ])
+        ready_fns = [
+            fn for fn in (aeneas_readiness.get("ready_functions") or []) if isinstance(fn, dict)
+        ]
+        if ready_fns:
+            lines.append("- **Ready Functions:** " + ", ".join(
+                _md_code(
+                    f"{fn.get('name', '')} ({fn.get('file', '')}:{fn.get('line', '')})"
+                    if fn.get("file")
+                    else str(fn.get("name", ""))
+                )
+                for fn in ready_fns[:12]
+            ))
+        refac_cands = [
+            rc for rc in (aeneas_readiness.get("refactor_candidates") or []) if isinstance(rc, dict)
+        ]
+        if refac_cands:
+            lines.append("- **Functional-Core Refactor Hints:**")
+            for rc in refac_cands[:10]:
+                loc = f" ({rc.get('file', '')}:{rc.get('line', '')})" if rc.get("file") else ""
+                hint = f" — {_md_prose(rc.get('hint', ''))}" if rc.get("hint") else ""
+                lines.append(f"  - {_md_code(str(rc.get('name', '')) + loc)}{hint}")
+        lines.append("")
+
+    passes = llm.get("passes") if isinstance(llm, dict) else None
+    if llm.get("enabled") and isinstance(passes, dict):
+        specialists = ", ".join(str(s) for s in (passes.get("specialists_run") or [])) or "default"
+        aud_prov = passes.get("auditor_provider") or llm.get("provider")
+        aud_mod = passes.get("auditor_model") or llm.get("model")
+        sk_prov = passes.get("skeptic_provider") or llm.get("skeptic_provider")
+        sk_mod = passes.get("skeptic_model") or llm.get("skeptic_model")
+        agentic_on = bool(llm.get("agentic"))
+        agentic_steps = passes.get("agentic_steps")
+        sk_part = (
+            f" · **Skeptic:** {_md_code(f'{sk_prov}/{sk_mod}' if sk_mod else str(sk_prov))}"
+            if sk_prov
+            else ""
+        )
+        ag_steps_part = (
+            f" ({int(agentic_steps)} step(s))"
+            if agentic_on and agentic_steps is not None
+            else ""
+        )
+        lines.extend([
+            "### LLM Multi-Pass Adversarial Skeptic Summary",
+            "",
+            f"- **Auditor:** {_md_code(f'{aud_prov}/{aud_mod}')}{sk_part}",
+            f"- **Agentic Investigation:** {'enabled' if agentic_on else 'disabled'}{ag_steps_part}",
+            f"- **Specialists Run:** {_md_cell(specialists)}",
+            f"- **Candidates Proposed:** {passes.get('candidates_proposed', 0)}",
+            f"- **Skeptic Confirmed:** {passes.get('skeptic_confirmed', 0)} · **Downgraded:** {passes.get('skeptic_downgraded', 0)} · **Rejected (Pruned):** {passes.get('skeptic_rejected', 0)}",
+        ])
+        if passes.get("exploits_retrieved") is not None:
+            ex_ids = ", ".join(str(x) for x in (passes.get("matched_exploit_ids") or []))
+            ex_suffix = f" ({_md_prose(ex_ids)})" if ex_ids else ""
+            lines.append(
+                f"- **Exploit Playbooks Injected:** {int(passes.get('exploits_retrieved', 0) or 0)}{ex_suffix}"
+            )
+        lines.append("")
+
+    sec_num = 2
+    has_rust = "rust" in [str(lang).lower() for lang in langs]
+    surface_ixs = (surface.get("instructions") or []) if isinstance(surface, dict) else []
+    if isinstance(surface, dict) and surface and (has_rust or bool(surface_ixs)):
+        priv = surface.get("privilege_summary") or {}
+        ixs = surface_ixs
+        mutations = surface.get("state_mutations") or []
+        lines.extend([
+            f"## {sec_num}. Attack-Surface & Privilege Matrix",
+            "",
+            f"- **Instructions:** {priv.get('total_instructions', len(ixs))} · "
+            f"**Unsigned Mutators:** {priv.get('unsigned_mutators', 0)} · "
+            f"**CPI Handlers:** {priv.get('cpi_instructions', 0)} · "
+            f"**Pure Math Helpers:** {priv.get('pure_math_helpers', 0)}",
+            "",
+        ])
+        if ixs:
+            lines.extend([
+                "| Instruction | Location | Signers | Mutable Accounts | CPIs | Linked Findings | Risk |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :---: |",
+            ])
+            for ix in ixs:
+                if not isinstance(ix, dict):
+                    continue
+                loc = f"{ix.get('file', '')}:{ix.get('line', '')}" if ix.get("file") else "-"
+                signers = ", ".join(ix.get("signers") or []) or "**NONE**"
+                muts = ", ".join(ix.get("mut_accounts") or []) or "read-only"
+                cpis = ", ".join(ix.get("cpis") or []) or "none"
+                fids = ", ".join(ix.get("finding_ids") or []) or "clean"
+                risk = str(ix.get("risk", "low")).upper()
+                lines.append(
+                    f"| {_md_code(ix.get('name', ''), table_cell=True)} | {_md_code(loc, table_cell=True)} | {_md_cell(signers)} | "
+                    f"{_md_cell(muts)} | {_md_cell(cpis)} | {_md_cell(fids)} | **{risk}** |"
+                )
+            lines.append("")
+        else:
+            lines.append("No Solana/Anchor instruction handlers detected in parsed Rust IR.")
+            lines.append("")
+
+        if mutations:
+            lines.extend([
+                "### Cross-Instruction State Mutations",
+                "",
+                "| State Struct | Field | Writer Instructions | Pause-Guard Gap |",
+                "| :--- | :--- | :--- | :---: |",
+            ])
+            for sm in mutations:
+                if not isinstance(sm, dict):
+                    continue
+                writers = ", ".join(sm.get("writers") or []) or "none"
+                gap = "**YES (GAP)**" if sm.get("has_pause_guard_gap") else "no"
+                lines.append(
+                    f"| {_md_code(sm.get('state', ''), table_cell=True)} | {_md_code(sm.get('field', ''), table_cell=True)} | {_md_cell(writers)} | {gap} |"
+                )
+            lines.append("")
+        sec_num += 1
+
+    matched_exploits = [
+        e for e in (audit_report.get("matched_exploits") or []) if isinstance(e, dict)
+    ]
+    if matched_exploits:
+        lines.extend([
+            f"## {sec_num}. Historic Solana Exploit Intelligence",
+            "",
+            "The following real-world Solana post-mortem playbooks matched this repository's parsed attack surface:",
+            "",
+            "| Playbook | Incident | Loss | Linked Rules | Matched Signals | Root Cause |",
+            "| :--- | :--- | :---: | :--- | :--- | :--- |",
+        ])
+        for ex in matched_exploits:
+            ex_id = _md_code(ex.get("id", ""), table_cell=True)
+            name = str(ex.get("name") or "")
+            incident = str(ex.get("incident") or name or "")
+            year = ex.get("year")
+            if year and str(year) not in incident:
+                incident = f"{incident} ({year})"
+            loss = _format_loss_usd(ex.get("loss_usd"))
+            rules = ", ".join(str(r) for r in (ex.get("rule_ids") or []) if str(r).strip()) or "-"
+            signals = ", ".join(str(s) for s in (ex.get("matched_signals") or [])[:6] if str(s).strip()) or "-"
+            root_cause = str(ex.get("root_cause") or name or "")
+            lines.append(
+                f"| {ex_id} | {_md_cell(incident)} | {_md_cell(loss)} | "
+                f"{_md_code(rules, table_cell=True)} | {_md_cell(signals)} | {_md_cell(root_cause)} |"
+            )
+        lines.append("")
+        sec_num += 1
+
+    raw_contracts = [
+        item for item in (
+            _normalize_contract_item(c) for c in (audit_report.get("contracts") or [])
+        )
+        if item is not None
+    ]
+    if raw_contracts:
+        lines.extend([
+            f"## {sec_num}. Inline `@leancat` Contracts",
+            "",
+            "Inline `/// @leancat` specifications extracted from Rust functions and `#[account]` structs:",
+            "",
+            "| Target | Kind | Location | Requires | Ensures | Invariant | Total |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :---: |",
+        ])
+        for c in raw_contracts:
+            loc = f"{c['file']}:{c['line']}" if c["file"] and c["line"] else (c["file"] or "-")
+            req_txt = "; ".join(_md_cell(expr) for expr in c["requires"]) or "-"
+            ens_txt = "; ".join(_md_cell(expr) for expr in c["ensures"]) or "-"
+            inv_txt = "; ".join(_md_cell(expr) for expr in c["invariants"]) or "-"
+            total_txt = "**yes**" if c["is_total"] else "no"
+            lines.append(
+                f"| {_md_code(c['target_name'], table_cell=True)} "
+                f"| {_md_cell(c['target_kind'])} "
+                f"| {_md_code(loc, table_cell=True)} "
+                f"| {req_txt} "
+                f"| {ens_txt} "
+                f"| {inv_txt} "
+                f"| {total_txt} |"
+            )
+        sigs = [c for c in raw_contracts if c.get("lean_signature")]
+        if sigs:
+            lines.append("")
+            lines.append("### Compiled Lean 4 Contract Signatures")
+            lines.append("")
+            for c in sigs:
+                lines.append(
+                    f"- **{_md_prose(c['target_name'])}**: {_md_code(c['lean_signature'])}"
+                )
+        lines.append("")
+        sec_num += 1
+
+    findings = audit_report.get("findings", [])
+    lines.append(f"## {sec_num}. Security Audit Findings & Recommendations")
+    lines.append("")
+    if not findings:
+        lines.append("No deterministic vulnerabilities were flagged by the active Solana/Anchor rule set.")
+        lines.append("")
+    else:
+        for f in findings:
+            lines.extend([
+                f"### [{_md_prose(f['id'])}] ({_md_prose(str(f['severity']).upper())}) {_md_prose(f['title'])}",
+                "",
+                f"- **Rule / Category:** {_md_code(f['rule_id'])} · {_md_prose(f['category'])} (Confidence: {_md_code(f['confidence'])})",
+                f"- **Formal Verification Triage:** {_md_code(f['fv_recommendation'])} — {_md_prose(f['fv_rationale'])}",
+                f"- **Summary:** {_md_prose(f['summary'])}",
+                f"- **Root Cause:** {_md_prose(f['root_cause'])}",
+                f"- **Attack Scenario:** {_md_prose(f['attack_scenario'])}",
+                f"- **Recommendation:** {_md_prose(f['recommendation'])}",
+            ])
+            if f.get("skeptic_note"):
+                lines.append(f"- **Adversarial Skeptic Note:** {_md_prose(f['skeptic_note'])}")
+            lines.append("- **Evidence:**")
+            for ev in f.get("evidence", []):
+                ev_loc = f"{ev['file']}:{ev['line']}"
+                snip = f" — {_md_code(ev['snippet'])}" if ev.get("snippet") else ""
+                lines.append(f"  - {_md_code(ev_loc)}{snip}")
+            lines.append("")
+    sec_num += 1
+
+    if isinstance(roadmap, dict) and roadmap:
+        lines.append(f"## {sec_num}. Prioritized Remediation Roadmap")
+        lines.append("")
+        roadmap_buckets = (
+            ("p0_before_mainnet", "### P0 — Before Mainnet (Critical / High)"),
+            ("p1_high_priority", "### P1 — High Priority (Medium)"),
+            ("p2_hardening", "### P2 — Hardening & Hygiene (Low / Info)"),
+        )
+        for key, heading in roadmap_buckets:
+            items = roadmap.get(key) or []
+            lines.append(heading)
+            lines.append("")
+            if not items:
+                lines.append("- None.")
+                lines.append("")
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                fv_tag = f" ({_md_code(item['fv_recommendation'])})" if item.get("fv_recommendation") else ""
+                action = f" — {_md_prose(item['action'])}" if item.get("action") else ""
+                lines.append(
+                    f"- **[{_md_prose(item.get('id', ''))}]** ({_md_prose(str(item.get('severity', '')).upper())} · {_md_code(item.get('rule_id', ''))}){fv_tag} "
+                    f"{_md_prose(item.get('title', ''))}{action}"
+                )
+            lines.append("")
+        sec_num += 1
+
+    if fv_proposal is not None:
+        triage = fv_proposal["triage"]
+        lines.extend([
+            f"## {sec_num}. Proposed Formal Verification Plan (Lean 4)",
+            "",
+            f"- **Proposal Digest:** {_md_code(fv_proposal['proposal_sha256'][:16])}",
+            f"- **Patch in Rust Only:** {triage['patch_only_count']} finding(s)",
+            f"- **Proposed Lean 4 Targets:** {triage['lean_candidate_count']} property group(s)",
+            "",
+        ])
+        if triage["patch_only_findings"]:
+            lines.append("### Findings Best Fixed Directly in Rust (Not Worth Formal Proof Overhead)")
+            lines.append("")
+            for item in triage["patch_only_findings"]:
+                lines.append(
+                    f"- **{_md_prose(item['finding_id'])}** ({_md_prose(str(item['severity']).upper())}) — {_md_prose(item['title'])}: {_md_prose(item['reason'])}"
+                )
+            lines.append("")
+
+        lines.append("### Recommended Properties to Formally Verify in Lean 4")
+        lines.append("")
+        cands = fv_proposal.get("candidates", [])
+        if not cands:
+            lines.append("No high-ROI Lean 4 candidates were inferred from the parsed Rust IR.")
+            lines.append("")
+        else:
+            for c in cands:
+                rel = ", ".join(c["related_findings"]) or "proactive invariant"
+                lines.extend([
+                    f"#### [{_md_prose(c['id'])}] ({_md_prose(c['priority'])}) {_md_prose(c['title'])}",
+                    "",
+                    f"- **Verification Tier:** {_md_code(c['verification_tier'])} · Effort: {_md_code(c['effort'])} · Linked Findings: {_md_code(rel)}",
+                    f"- **Guarantee:** {_md_prose(c['guarantee'])}",
+                    f"- **Why Lean 4:** {_md_prose(c['why_lean'])}",
+                    f"- **Draft Lean Signature:** {_md_code(c['lean_signature'])}",
+                    "- **Trust-Boundary Assumptions:**",
+                ])
+                for a in c.get("assumptions", []):
+                    lines.append(f"  - {_md_prose(a)}")
+                lines.append("")
+        sec_num += 1
+
+    if verify_result is not None:
+        verdict = str(verify_result.get("verdict") or classify_verdict(verify_result))
+        lines.extend([
+            f"## {sec_num}. Lean 4 Verification Results",
+            "",
+            f"- **Verdict Receipt:** {_md_code(verdict)} ({_md_code('leancat.verdict.axioms.v1')})",
+            f"- **Toolchain:** {_md_code(verify_result['lean_toolchain'])}",
+            f"- **Implementation Link:** {_md_code(verify_result['implementation_link'])}",
+            f"- **Lean Model SHA-256:** {_md_code(verify_result['lean_model_sha256'][:16])}",
+            "",
+            "| Candidate | Theorem | Outcome | Axioms |",
+            "| :---: | :--- | :--- | :--- |",
+        ])
+        for r in verify_result.get("results", []):
+            axioms = ", ".join(r["axioms"]) if r["axioms"] else "none"
+            lines.append(
+                f"| {_md_code(r['candidate_id'], table_cell=True)} | {_md_code(r['theorem'], table_cell=True)} | "
+                f"**{_md_cell(r['status'])}**: {_md_cell(r['conclusion'])} | {_md_code(axioms, table_cell=True)} |"
+            )
+        lines.extend([
+            "",
+            "> **Scope Disclosure:** Not claimed: " + ", ".join(_md_code(x) for x in verify_result.get("not_claimed", [])),
+            "",
+        ])
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_terminal_audit(view: View, audit_report: Dict[str, Any]) -> None:
+    target = audit_report["target"]
+    summary = audit_report["summary"]
+    by_sev = summary["by_severity"]
+    lean_sum = audit_report.get("lean_summary") or {}
+    llm = audit_report.get("llm") or {}
+    readiness = resolve_readiness(audit_report)
+    readiness_tone = READINESS_TONES.get(readiness["grade"], "amber")
+
+    langs = target.get("languages") or ["rust"]
+    stack_label = " + ".join(l.upper() for l in langs)
+    framework_label = resolve_framework_label(audit_report)
+    if framework_label and framework_label not in ("Rust", "Lean 4"):
+        stack_label += f" ({framework_label.upper()})"
+    if lean_sum.get("uses_lean_svm"):
+        stack_label += " (LEAN-SVM SOLANA)"
+    mode = "STATIC + LLM" if llm.get("enabled") else "DETERMINISTIC STATIC"
+    view.header(
+        f"01 · {stack_label} AUDIT ({mode})",
+        f"{target['name']}  /  {len(audit_report['source_sha256'])} file(s)  ·  digest {audit_report['audit_sha256'][:12]}",
+    )
+    view.para(
+        f"READINESS: {readiness['grade']}  ·  Risk Score {readiness['risk_score']}/100",
+        readiness_tone,
+        2,
+    )
+    if readiness.get("rationale"):
+        view.para(readiness["rationale"], "gray", 2)
+    counts_line = "  ·  ".join(
+        f"{by_sev.get(s, 0)} {s}" for s in ("critical", "high", "medium", "low", "info")
+    )
+    view.para(counts_line, "white", 2)
+    aeneas_readiness = audit_report.get("aeneas_readiness")
+    if isinstance(aeneas_readiness, dict) and int(aeneas_readiness.get("total_functions", 0) or 0) > 0:
+        view.para(
+            f"Aeneas Rust->Lean 4: {int(aeneas_readiness.get('ready_count', 0) or 0)} ready · "
+            f"{int(aeneas_readiness.get('refactorable_count', 0) or 0)} refactorable · "
+            f"{int(aeneas_readiness.get('incompatible_count', 0) or 0)} incompatible",
+            "blue",
+            2,
+        )
+    passes = llm.get("passes") if isinstance(llm, dict) else None
+    if llm.get("enabled") and isinstance(passes, dict):
+        view.para(
+            f"LLM Multi-Pass Skeptic: {passes.get('candidates_proposed', 0)} proposed · "
+            f"{passes.get('skeptic_confirmed', 0)} confirmed · "
+            f"{passes.get('skeptic_downgraded', 0)} downgraded · "
+            f"{passes.get('skeptic_rejected', 0)} pruned",
+            "blue",
+            2,
+        )
+    if lean_sum.get("lean_file_count", 0) > 0:
+        tc = lean_sum.get("toolchain") or "unpinned"
+        view.para(
+            f"Lean 4: {lean_sum['lean_file_count']} files · {lean_sum['theorem_count']} theorems · "
+            f"{lean_sum['sorry_count']} sorry · {lean_sum['custom_axiom_count']} custom axioms · "
+            f"{lean_sum['partial_def_count']} partial defs · toolchain {tc}",
+            "blue",
+            2,
+        )
+    if target.get("commit_sha"):
+        view.para(f"Commit {target['commit_sha'][:12]}  ·  {target['origin']}", "gray", 2)
+
+    matched_exploits = [
+        e for e in (audit_report.get("matched_exploits") or []) if isinstance(e, dict)
+    ]
+    if matched_exploits:
+        ex_labels = ", ".join(
+            f"{safe(e.get('id', ''))} ({safe(e.get('incident') or e.get('name') or '')})"
+            for e in matched_exploits[:4]
+        )
+        more = f" +{len(matched_exploits) - 4} more" if len(matched_exploits) > 4 else ""
+        view.para(
+            f"Exploit Intelligence: {len(matched_exploits)} matched — {ex_labels}{more}",
+            "amber",
+            2,
+        )
+
+    inline_contracts = [
+        item for item in (
+            _normalize_contract_item(c) for c in (audit_report.get("contracts") or [])
+        )
+        if item is not None
+    ]
+    if inline_contracts:
+        c_names = ", ".join(safe(c["target_name"]) for c in inline_contracts[:6])
+        c_more = f" +{len(inline_contracts) - 6} more" if len(inline_contracts) > 6 else ""
+        view.para(
+            f"Inline @leancat Contracts: {len(inline_contracts)} annotated — {c_names}{c_more}",
+            "blue",
+            2,
+        )
+
+    findings = audit_report.get("findings", [])
+    if not findings:
+        view.write()
+        view.note("Zero issues detected by the active Solana/Lean 4 static rule set.", "green")
+        return
+
+    for f in findings:
+        tone = SEV_TONES.get(f["severity"], "gray")
+        view.write()
+        view.para(
+            f"{f['id']}  {f['severity'].upper()}  [{f['rule_id']}]  ({f['fv_recommendation']})",
+            tone,
+            2,
+        )
+        view.para(f["title"], "white")
+        view.para(f["summary"])
+        cited = " · ".join(f"{e['file']}:{e['line']}" for e in f.get("evidence", []))
+        if cited:
+            view.para(cited, "blue")
+        view.para("Fix: " + f["recommendation"], "green")
+
+
+def render_terminal_attack_surface(view: View, audit_report: Dict[str, Any]) -> None:
+    """Display the Solana Attack-Surface Privilege Matrix & Readiness Verdict in the terminal."""
+    target = audit_report.get("target") or {}
+    readiness = resolve_readiness(audit_report)
+    readiness_tone = READINESS_TONES.get(readiness["grade"], "amber")
+    surface = audit_report.get("attack_surface")
+
+    view.header(
+        "ATTACK-SURFACE & PRIVILEGE MATRIX",
+        f"{target.get('name', 'unknown')}  /  Readiness: {readiness['grade']} ({readiness['risk_score']}/100)",
+    )
+    view.para(
+        f"READINESS: {readiness['grade']}  ·  Risk Score {readiness['risk_score']}/100",
+        readiness_tone,
+        2,
+    )
+    if readiness.get("rationale"):
+        view.para(readiness["rationale"], "gray", 2)
+
+    if not isinstance(surface, dict) or not surface:
+        view.write()
+        view.note("No attack-surface privilege matrix was recorded for this audit.", "gray")
+        return
+
+    priv = surface.get("privilege_summary") or {}
+    ixs = surface.get("instructions") or []
+    mutations = surface.get("state_mutations") or []
+
+    view.para(
+        f"Instructions: {priv.get('total_instructions', len(ixs))}  ·  "
+        f"Unsigned Mutators: {priv.get('unsigned_mutators', 0)}  ·  "
+        f"CPI Handlers: {priv.get('cpi_instructions', 0)}  ·  "
+        f"Pure Math: {priv.get('pure_math_helpers', 0)}",
+        "white",
+        2,
+    )
+
+    if not ixs:
+        view.write()
+        view.note("No Solana/Anchor instruction handlers found in parsed Rust IR.", "gray")
+    else:
+        for ix in ixs:
+            if not isinstance(ix, dict):
+                continue
+            risk = str(ix.get("risk", "low")).lower()
+            tone = SEV_TONES.get(risk, "gray")
+            loc = f"{ix.get('file', '')}:{ix.get('line', '')}" if ix.get("file") else ""
+            signers = ", ".join(ix.get("signers") or []) or "NONE"
+            muts = ", ".join(ix.get("mut_accounts") or []) or "read-only"
+            cpis = ", ".join(ix.get("cpis") or []) or "none"
+            fids = ", ".join(ix.get("finding_ids") or []) or "clean"
+            view.write()
+            view.para(
+                f"{ix.get('name', 'unknown')}  [{risk.upper()}]" + (f"  ({loc})" if loc else ""),
+                tone,
+                2,
+            )
+            signer_tone = "red" if (ix.get("mut_accounts") and not ix.get("signers")) else "white"
+            view.para(f"Signers: {signers}", signer_tone)
+            view.para(f"Mutable: {muts}  ·  CPIs: {cpis}", "gray")
+            view.para(f"Findings: {fids}", "blue" if ix.get("finding_ids") else "green")
+
+    if mutations:
+        view.write()
+        view.para("STATE MUTATIONS & PAUSE COVERAGE", "blue", 2)
+        for sm in mutations:
+            if not isinstance(sm, dict):
+                continue
+            writers = ", ".join(sm.get("writers") or []) or "none"
+            gap = bool(sm.get("has_pause_guard_gap"))
+            suffix = "  [PAUSE GUARD GAP]" if gap else ""
+            view.para(
+                f"{sm.get('state', '')}.{sm.get('field', '')}  <-  {writers}{suffix}",
+                "red" if gap else "gray",
+                4,
+            )
+
+
+def render_terminal_finding_detail(view: View, finding: Dict[str, Any]) -> None:
+    tone = SEV_TONES.get(finding["severity"], "gray")
+    view.header(f"FINDING {finding['id']}", finding["title"])
+    view.para(
+        f"{finding['severity'].upper()}  ·  {finding['rule_id']}  ·  {finding['category']}  ·  confidence {finding['confidence']}",
+        tone,
+        2,
+    )
+    view.write()
+    view.para("Root cause: " + finding["root_cause"], "white", 2)
+    view.para("Attack scenario: " + finding["attack_scenario"], "amber", 2)
+    view.para("Recommendation: " + finding["recommendation"], "green", 2)
+    view.para(
+        f"Lean 4 triage ({finding['fv_recommendation']}): " + finding["fv_rationale"],
+        "blue",
+        2,
+    )
+    if finding.get("skeptic_note"):
+        view.para("Adversarial skeptic note: " + str(finding["skeptic_note"]), "blue", 2)
+    view.write()
+    for ev in finding.get("evidence", []):
+        view.para(f"{ev['file']}:{ev['line']}", "blue", 2)
+        if ev.get("snippet"):
+            view.para(ev["snippet"], "white")
+
+
+def render_terminal_proposal(
+    view: View,
+    proposal: Dict[str, Any],
+    *,
+    approved: bool = False,
+) -> None:
+    triage = proposal["triage"]
+    view.header(
+        "02 · PROPOSED LEAN 4 VERIFICATION PLAN",
+        f"{proposal['target']['name']}  /  {triage['lean_candidate_count']} Lean target(s)  ·  "
+        f"{triage['patch_only_count']} Rust-only patch(es)",
+    )
+    view.para(
+        f"Proposal {proposal['proposal_sha256'][:12]}   ·   {'APPROVED' if approved else 'AWAITING APPROVAL'}",
+        "green" if approved else "amber",
+        2,
+    )
+    cands = proposal.get("candidates", [])
+    if not cands:
+        view.note("No Lean 4 verification candidates inferred from this codebase.", "gray")
+        return
+
+    for c in cands:
+        mark = "[x]" if c.get("selected", True) else "[ ]"
+        view.write()
+        view.para(
+            f"{mark} {c['id']}  {c['priority']}  ·  {c['verification_tier']}  (effort: {c['effort']})",
+            "blue" if c.get("selected", True) else "gray",
+            2,
+        )
+        view.para(c["title"], "white")
+        view.para(c["guarantee"])
+        view.para("Why Lean: " + c["why_lean"], "gray")
+        view.para("Draft: " + c["lean_signature"], "amber")
+
+
+def render_terminal_verify(view: View, result: Dict[str, Any]) -> None:
+    view.header(
+        "03 · LEAN 4 VERIFICATION RESULT",
+        f"Toolchain {result['lean_toolchain']}  /  link: {result['implementation_link']}",
+    )
+    verdict = str(result.get("verdict") or classify_verdict(result))
+    verdict_tone = (
+        "green"
+        if verdict == "VERIFIED_NO_SORRY"
+        else ("amber" if verdict == "COUNTEREXAMPLE_PROVED" else "red")
+    )
+    verdict_path = result.get("verdict_axioms_path")
+    verdict_line = f"Verdict Receipt: {safe(verdict)} (leancat.verdict.axioms.v1)"
+    if verdict_path:
+        verdict_line += f"  ·  saved to {safe(verdict_path)}"
+    view.para(verdict_line, verdict_tone, 2)
+    for item in result.get("results", []):
+        tone = "green" if item["status"] == "proved" else "red"
+        view.write()
+        view.para(f"{item['candidate_id']}  {item['status'].upper()}", tone, 2)
+        view.para(item["conclusion"], "white")
+        view.para(item["theorem"], "blue")
+        view.para("Axioms: " + (", ".join(item["axioms"]) or "none"))
+    view.write()
+    view.para(
+        f"Tied to proposal {result['proposal_sha256'][:12]} · model {result['lean_model_sha256'][:12]}. "
+        "Abstract model verification does not certify BPF runtime or deployment.",
+        "gray",
+        2,
+    )
+
+
+def render_terminal_aeneas(
+    view: View,
+    readiness: Dict[str, Any],
+    toolchain: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Display Aeneas Rust-to-Lean 4 extraction readiness, refactor hints, and toolchain status."""
+    total = int(readiness.get("total_functions", 0) or 0)
+    ready_cnt = int(readiness.get("ready_count", 0) or 0)
+    refac_cnt = int(readiness.get("refactorable_count", 0) or 0)
+    incomp_cnt = int(readiness.get("incompatible_count", 0) or 0)
+
+    view.header(
+        "AENEAS RUST-TO-LEAN 4 READINESS",
+        f"{ready_cnt} ready  ·  {refac_cnt} refactorable  ·  {incomp_cnt} incompatible  ({total} Rust function(s))",
+    )
+
+    if isinstance(toolchain, dict) and toolchain:
+        view.para("TOOLCHAIN STATUS", "blue", 2)
+        for key, label in (
+            ("charon", "Charon"),
+            ("aeneas", "Aeneas"),
+            ("cargo", "Cargo"),
+            ("rustc", "Rustc"),
+        ):
+            info = toolchain.get(key) or {}
+            if info.get("available"):
+                ver = info.get("version") or "installed"
+                view.para(f"{label:<8} OK · {ver}", "green", 4)
+            else:
+                view.para(f"{label:<8} not installed", "gray", 4)
+        ext_ready = bool(toolchain.get("ready_for_extraction"))
+        view.para(
+            "Extraction pipeline: READY (charon + aeneas + cargo available)"
+            if ext_ready
+            else "Extraction pipeline: EXPORT-ONLY (install charon & aeneas to run Lean extraction)",
+            "green" if ext_ready else "amber",
+            2,
+        )
+        view.write()
+
+    if total == 0:
+        view.note("No Rust functions found in the loaded workspace.", "gray")
+        return
+
+    ready_fns = [fn for fn in (readiness.get("ready_functions") or []) if isinstance(fn, dict)]
+    view.para(f"READY FOR AENEAS EXTRACTION ({ready_cnt})", "green" if ready_fns else "gray", 2)
+    if ready_fns:
+        for fn in ready_fns:
+            loc = f"{fn.get('file', '')}:{fn.get('line', '')}" if fn.get("file") else ""
+            params = fn.get("params", "")
+            ret = fn.get("return_type", "")
+            sig = f"({params}) -> {ret}" if ret else f"({params})"
+            view.para(f"{fn.get('name', 'unknown')}{sig}" + (f"  [{loc}]" if loc else ""), "white", 4)
+    else:
+        view.para("None yet. Extract pure arithmetic/accounting logic into a pure Rust module.", "gray", 4)
+
+    refac_cands = [rc for rc in (readiness.get("refactor_candidates") or []) if isinstance(rc, dict)]
+    if refac_cands:
+        view.write()
+        view.para(f"REFACTORABLE HANDLERS — FUNCTIONAL CORE HINTS ({refac_cnt})", "amber", 2)
+        for rc in refac_cands:
+            loc = f"{rc.get('file', '')}:{rc.get('line', '')}" if rc.get("file") else ""
+            view.para(f"{rc.get('name', 'unknown')}" + (f"  [{loc}]" if loc else ""), "white", 4)
+            if rc.get("hint"):
+                view.para("Hint: " + str(rc["hint"]), "blue", 6)
+
+    blockers = readiness.get("blockers_summary") or {}
+    if isinstance(blockers, dict) and blockers:
+        view.write()
+        parts = [f"{k}: {v}" for k, v in sorted(blockers.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))]
+        view.para("Top blockers: " + "  ·  ".join(parts), "gray", 2)
+
+
+def _extract_contract_exprs(clauses: Any) -> List[str]:
+    out: List[str] = []
+    if not isinstance(clauses, (list, tuple)):
+        return out
+    for item in clauses:
+        if isinstance(item, dict):
+            expr = str(item.get("expr") or item.get("raw") or "").strip()
+        elif hasattr(item, "expr"):
+            expr = str(getattr(item, "expr") or "").strip()
+        else:
+            expr = str(item or "").strip()
+        if expr:
+            out.append(expr)
+    return out
+
+
+def _normalize_contract_item(item: Any) -> Optional[Dict[str, Any]]:
+    raw = item.to_dict() if hasattr(item, "to_dict") and callable(item.to_dict) else item
+    if not isinstance(raw, dict):
+        return None
+    lean_spec = raw.get("lean_spec") if isinstance(raw.get("lean_spec"), dict) else {}
+    lean_sig = str(raw.get("lean_signature") or lean_spec.get("lean_signature") or "").strip()
+    return {
+        "target_name": str(raw.get("target_name") or raw.get("name") or "unknown"),
+        "target_kind": str(raw.get("target_kind") or "function"),
+        "file": str(raw.get("file") or ""),
+        "line": raw.get("line", ""),
+        "is_total": bool(raw.get("is_total", False)),
+        "requires": _extract_contract_exprs(raw.get("requires") or raw.get("requires_exprs") or []),
+        "ensures": _extract_contract_exprs(raw.get("ensures") or raw.get("ensures_exprs") or []),
+        "invariants": _extract_contract_exprs(raw.get("invariants") or raw.get("invariant_exprs") or []),
+        "lean_signature": lean_sig,
+    }
+
+
+def render_terminal_contracts(
+    view: View,
+    contracts: Sequence[Any],
+    *,
+    title: str = "INLINE @LEANCAT CONTRACTS",
+) -> None:
+    """Display parsed inline /// @leancat contracts and compiled Lean 4 signatures."""
+    items = [
+        item for item in (_normalize_contract_item(c) for c in (contracts or []))
+        if item is not None
+    ]
+    view.header(
+        safe(title),
+        f"{len(items)} inline @leancat contract(s)",
+    )
+    if not items:
+        view.write()
+        view.note("No inline /// @leancat contracts found in the target Rust files.", "gray")
+        return
+
+    for c in items:
+        target_name = safe(c["target_name"])
+        target_kind = safe(c["target_kind"])
+        loc = f"{safe(c['file'])}:{safe(c['line'])}" if c["file"] and c["line"] else safe(c["file"])
+        total_tag = "  ·  @leancat total" if c["is_total"] else ""
+        loc_tag = f"  ({loc})" if loc else ""
+        view.write()
+        view.para(f"{target_name}  [{target_kind}]{total_tag}{loc_tag}", "blue", 2)
+        for expr in c["requires"]:
+            view.para(f"requires  {{ {safe(expr)} }}", "amber", 4)
+        for expr in c["ensures"]:
+            view.para(f"ensures   {{ {safe(expr)} }}", "green", 4)
+        for expr in c["invariants"]:
+            view.para(f"invariant {{ {safe(expr)} }}", "white", 4)
+        if c["is_total"] and not (c["requires"] or c["ensures"] or c["invariants"]):
+            view.para("total     (terminating / non-vacuous handler)", "green", 4)
+        if c["lean_signature"]:
+            view.para("Lean 4:   " + safe(c["lean_signature"]), "gray", 4)
+
+
+def render_terminal_exploits(
+    view: View,
+    playbooks: Sequence[Dict[str, Any]],
+    *,
+    title: str = "SOLANA EXPLOIT KNOWLEDGE BASE",
+) -> None:
+    """Display historic Solana exploit playbooks cleanly in the terminal."""
+    items = [p for p in (playbooks or []) if isinstance(p, dict)]
+    view.header(
+        safe(title),
+        f"{len(items)} historic Solana exploit playbook(s)",
+    )
+    if not items:
+        view.write()
+        view.note("No matching historic Solana exploit playbooks found.", "gray")
+        return
+
+    for pb in items:
+        pb_id = safe(pb.get("id", "EXP-UNKNOWN"))
+        name = safe(pb.get("name", ""))
+        incident = safe(pb.get("incident", ""))
+        year = pb.get("year")
+        loss = safe(_format_loss_usd(pb.get("loss_usd")))
+        rules = [safe(r) for r in (pb.get("rule_ids") or []) if str(r).strip()]
+        rules_str = ", ".join(rules) if rules else "none"
+        score = pb.get("match_score")
+        signals = [safe(s) for s in (pb.get("matched_signals") or []) if str(s).strip()]
+
+        meta_parts = [pb_id]
+        if incident:
+            inc_str = f"{incident} ({safe(year)})" if year and str(year) not in incident else incident
+            meta_parts.append(inc_str)
+        if loss and loss != "N/A":
+            meta_parts.append(f"Loss: {loss}" if loss.startswith("$") else loss)
+        if score is not None:
+            meta_parts.append(f"Match: {safe(score)}")
+
+        view.write()
+        view.para("  ·  ".join(meta_parts), "amber", 2)
+        if name:
+            view.para(name, "white", 4)
+        view.para(f"Linked rules: {rules_str}", "blue", 4)
+        if signals:
+            view.para("Matched signals: " + ", ".join(signals[:8]), "gray", 4)
+        root_cause = safe(pb.get("root_cause", ""))
+        if root_cause:
+            view.para("Root cause: " + root_cause, "white", 4)
+        checklist = [safe(item) for item in (pb.get("audit_checklist") or []) if str(item).strip()]
+        if checklist:
+            view.para("Audit checklist:", "green", 4)
+            for chk in checklist:
+                view.para("- " + chk, "gray", 6)
+        guardrails = [safe(item) for item in (pb.get("false_positive_guardrails") or []) if str(item).strip()]
+        if guardrails:
+            view.para("False-positive guardrails (safe patterns):", "blue", 4)
+            for gr in guardrails:
+                view.para("- " + gr, "gray", 6)
+        lean_inv = safe(pb.get("lean_invariant", ""))
+        if lean_inv:
+            view.para("Lean 4 invariant: " + lean_inv, "gray", 4)

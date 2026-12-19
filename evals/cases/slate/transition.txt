@@ -1,0 +1,6 @@
+The state stores whether a single job is released and whether it is complete.
+Each tick, independently, the scheduler may choose WORK or WAIT.
+If already complete or not released: leave state unchanged.
+If WORK and released: mark complete.
+If WAIT and released: mark complete using the fallback worker.
+Existing check: there is a choice of actions that completes a released job by the second tick.

@@ -1,0 +1,10 @@
+[package]
+name = "pinocchio-unchecked-vuln"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pinocchio = "0.8"
+
+[profile.release]
+overflow-checks = true

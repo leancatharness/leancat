@@ -1,0 +1,9 @@
+State: owner, balance (natural-number units).
+
+withdraw(caller, amount):
+    if caller is not owner: return Denied
+    if amount is zero or amount exceeds balance: return Denied
+    balance = balance minus amount
+    return Success
+
+An existing claim says: if withdraw returns Success, caller is the owner.

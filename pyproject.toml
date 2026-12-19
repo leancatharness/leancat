@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leancat"
+version = "0.2.0"
+description = "LEAN CAT — Solana Rust security audit & Lean 4 formal verification CLI agent"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/leancatharness/leancat"
+Repository = "https://github.com/leancatharness/leancat"
+
+[project.scripts]
+leancat = "leancat.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["leancat*"]

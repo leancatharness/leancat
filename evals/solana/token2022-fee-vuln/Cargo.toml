@@ -1,0 +1,12 @@
+[package]
+name = "token2022-fee-vault"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anchor-lang = "0.30.1"
+anchor-spl = "0.30.1"
+spl-token-2022 = "3.0.0"
+
+[profile.release]
+overflow-checks = true
