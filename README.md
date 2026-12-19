@@ -1,18 +1,61 @@
-# LEAN CAT
+<p align="center">
+  <img src="assets/banner.jpg" alt="LEAN CAT — Solana Rust Security Audit &amp; Lean 4 Formal Verification Harness" width="100%" />
+</p>
 
-LEAN CAT is a model-agnostic BYOK Solana Rust & Lean 4 cybersecurity audit and formal verification harness. Give it local Rust/Lean files, an Anchor workspace, or a GitHub repository URL:
+<h1 align="center">LEAN CAT</h1>
 
-1. **Cybersecurity Audit (45 Solana + 3 Contract + 7 Lean 4 Deterministic Detectors)** — parses Anchor, Native `solana-program`, and Pinocchio Rust code into a Program IR and Lean 4 projects into a Lean IR, constructs a Cross-File Workspace Call Graph with inter-procedural helper guard propagation, extracts inline `/// @leancat` Rust contracts (`requires` / `ensures` / `invariant` / `total`), detects the Solana framework automatically, computes an Attack-Surface Privilege Matrix & Readiness Verdict (`BLOCK_MAINNET` / `NEEDS_REMEDIATION` / `CONDITIONAL_PASS` / `PASS_STATIC_GATE`), matches real-world Solana post-mortems, and renders audit-firm dossiers (`terminal`, self-contained `report.html`, `REPORT.md`, `report.sarif`, `audit.json`).
-2. **Cross-File Workspace Graph & Inter-Procedural Analysis (`leancat graph` / `/graph`)** — indexes multi-file Rust workspaces (`mod` declarations, `use` imports, helper functions, cross-file call edges, shared state account writers/readers, and PDA seed namespaces), propagates validated signer/owner/authority/pause checks across helper boundaries to eliminate false positives on well-structured protocols, and runs 4 cross-file detectors (`SOL-042`–`SOL-045`).
-3. **Offline Exploit PoC Generator (`leancat poc` / `/poc`)** — deterministically synthesizes local-sandbox Rust exploit test templates targeting **LiteSVM** (`litesvm`), **Anchor** (`anchor`), or **solana-program-test** (`program-test`) for audited Solana and contract findings, complete with attack steps, concrete assertions, offline safety banner, and symlink-safe file export (`--out-dir`).
-4. **Solana Exploit Brain (`leancat exploits` & Dynamic Playbook Retrieval)** — built-in library of 12 historic Solana exploit & Sealevel attack playbooks (`Wormhole`, `Cashio`, `Crema`, `Nirvana`, `Mango`, `Jet`, CPI return-data, PDA seed collisions, instructions introspection, Token-2022 extensions, zero-copy `AccountLoader`, unbounded `Vec` CU exhaustion) paired with 10 deterministic post-mortem detectors (`SOL-032`–`SOL-041`) and dynamic attack-surface retrieval that injects targeted audit checklists into Specialist BYOK auditors and false-positive guardrails into the Adversarial Skeptic.
-5. **Aeneas Rust-to-Lean 4 Extraction & Implementation Proofs (`leancat aeneas --verify-impl`)** — classifies every Rust function as Aeneas `ready`, `refactorable` (with functional-core refactor hints), or `incompatible`, exports a standalone zero-dependency compilable pure-Rust crate (`--export-crate`), drives `charon` + `aeneas -backend lean` (`--extract-lean`), checks structural refinement alignment (detecting missing functions, signature drift, or forbidden Lean escapes), and verifies inline `/// @leancat` contracts directly against Aeneas-extracted Lean 4 definitions (`IMPLEMENTATION_LINK: aeneas_extracted_rust_implementation`).
-6. **Reusable GitHub Action (`action.yml`) & CI Gate (`leancat ci`)** — drop-in composite GitHub Action (`leancatharness/leancat@main`) and `leancat ci` gate that block PRs on configurable severity thresholds (`--fail-on critical|high|medium|low|never`) or drifted/failing Lean 4 proofs, generate XSS-safe Pull Request comments (`pr-comment.md`), emit `<out-dir>/leancat.verdict.axioms`, upload SARIF 2.1.0 to GitHub Code Scanning, and scaffold minimal-permission workflows (`--init-workflow`).
-7. **Solana Security & Lean 4 Benchmark Harness (`leancat bench` / `/bench`)** — reproducible evaluation harness across 60 paired vulnerable/safe Solana programs (`baseline`, `postmortems`, `contracts`, `multifile`) reporting TP/FN/FP/TN, Precision, Recall, F1, FPR, latency, and optional live Lean 4 proof rates (`--verify-lean`) in terminal, `leancat.bench.v1` JSON, or XSS-safe Markdown leaderboards.
-8. **Model-Agnostic BYOK Agentic Harness** — bring your own API key for **Google Gemini**, **Anthropic Claude**, **OpenAI**, **OpenRouter**, **Ollama** (local), or **Codex CLI**. Run multi-pass specialist audits with an **Adversarial Skeptic** cross-model critic (`--provider anthropic --skeptic-provider google`) and a sandboxed read-only **agentic tool-use investigation loop** (`--agentic`).
-9. **Inline Rust Contracts (`leancat contracts`), `.verdict.axioms` Trust Receipts & Per-Goal Lean 4 Proof-Repair** — write inline `/// @leancat requires { ... }`, `/// @leancat ensures { ... }`, `/// @leancat invariant { ... }`, and `/// @leancat total` doc-comment contracts directly on Solana Rust handlers and `#[account]` structs; separate mechanical Rust/Anchor patches from high-ROI mathematical invariants; require a SHA-256 human approval receipt before proving; run `lean -DwarningAsError=true` with `#print axioms` hygiene (forbidding `sorryAx` and custom axioms); emit deterministic `.verdict.axioms` trust receipts (`--verdict-out` / `/verdict`); and run targeted per-goal LLM-assisted proof repair (`--repair --only <prefix>`) with structured Lean 4 `unsolved goals` feedback and cryptographically locked theorem statements.
+<p align="center">
+  <strong>Model-agnostic BYOK cybersecurity audit &amp; Lean 4 formal verification harness for Solana Rust and Lean 4.</strong>
+</p>
 
-Python 3.9+ stdlib-only with zero mandatory third-party dependencies.
+<p align="center">
+  <img src="https://img.shields.io/badge/Solana-Anchor%20%7C%20Native%20%7C%20Pinocchio-FF8C00?style=flat-square" alt="Solana Frameworks" />
+  <img src="https://img.shields.io/badge/Formal%20Verification-Lean%204%20%2B%20Aeneas-111111?style=flat-square" alt="Lean 4 + Aeneas" />
+  <img src="https://img.shields.io/badge/Detectors-55%20Deterministic-FF8C00?style=flat-square" alt="55 Detectors" />
+  <img src="https://img.shields.io/badge/Benchmarks-60%2F60%20%C2%B7%200%25%20FPR-2EA043?style=flat-square" alt="60/60 Benchmarks 0% FPR" />
+  <img src="https://img.shields.io/badge/Python-3.9%2B%20Stdlib--Only-111111?style=flat-square" alt="Python 3.9+ Stdlib-Only" />
+  <img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" />
+</p>
+
+<p align="center">
+  <a href="#quick-install">Install</a> &bull;
+  <a href="#quickstart-audit-cross-model-skeptic--lean-4-verification">Quickstart</a> &bull;
+  <a href="#inline--leancat-contracts-verdictaxioms-receipts--per-goal-proof-repair">Contracts &amp; Lean 4</a> &bull;
+  <a href="#cross-file-workspace-graph-leancat-graph--graph">Workspace Graph</a> &bull;
+  <a href="#offline-exploit-poc-generator-leancat-poc--poc">Exploit PoCs</a> &bull;
+  <a href="#aeneas-implementation-proofs-leancat-aeneas---verify-impl">Aeneas</a> &bull;
+  <a href="#github-action-actionyml--ci-gate-mode-leancat-ci">GitHub Action</a> &bull;
+  <a href="#solana-security-benchmark-suite-leancat-bench">Benchmarks</a>
+</p>
+
+---
+
+Give **LEAN CAT** local Rust/Lean files, a multi-file Anchor/Pinocchio workspace, or a GitHub repository URL. It runs a deterministic + cross-model BYOK cybersecurity audit, generates runnable local-sandbox exploit PoCs, proposes high-ROI Lean 4 invariants, and verifies proofs with strict `#print axioms` hygiene and `.verdict.axioms` trust receipts — **Python 3.9+ stdlib-only with zero mandatory third-party dependencies.**
+
+```mermaid
+flowchart LR
+    A["Solana Rust / Lean 4 Repo"] --> B["Cross-File Graph + 55 Detectors + Exploit Brain"]
+    B --> C["BYOK Specialists + Adversarial Skeptic"]
+    B --> D["Runnable PoCs (LiteSVM / Anchor / ProgramTest)"]
+    C --> E["Audit Dossier (HTML / MD / SARIF / CI)"]
+    B --> F["@leancat Contracts + Lean 4 / Aeneas Prover"]
+    F --> G[".verdict.axioms Receipt (0 sorryAx)"]
+```
+
+## Capabilities at a Glance
+
+| Pillar | What It Does | Command |
+| :--- | :--- | :--- |
+| **Cybersecurity Audit** | 45 Solana + 3 Contract + 7 Lean 4 deterministic detectors across Anchor, native `solana-program`, and Pinocchio; Attack-Surface Privilege Matrix; Readiness Verdict; HTML5, Markdown, SARIF 2.1.0 & JSON dossiers. | `leancat audit` |
+| **Cross-File Workspace Graph** | Resolves multi-file `mod` / `use` call edges, shared `#[account]` writers/readers, and PDA seed namespaces; propagates verified helper auth guards to eliminate false positives; runs `SOL-042`–`SOL-045`. | `leancat graph` |
+| **Offline Exploit PoCs** | Synthesizes local-sandbox **LiteSVM**, **Anchor**, or **solana-program-test** Rust exploit harnesses with step-by-step attacker setup, concrete `assert!`, safety banner, and symlink-safe export. | `leancat poc` |
+| **Solana Exploit Brain** | 12 historic post-mortem playbooks (`Wormhole`, `Cashio`, `Crema`, `Nirvana`, `Mango`, `Jet`, Token-2022, zero-copy, CU DoS) + 10 post-mortem detectors (`SOL-032`–`SOL-041`) dynamically injected into BYOK prompts. | `leancat exploits` |
+| **BYOK Multi-Model Harness** | Bring your own API key for **Google Gemini**, **Anthropic Claude**, **OpenAI**, **OpenRouter**, **Ollama**, or **Codex CLI** with cross-model **Adversarial Skeptic** pruning & read-only `--agentic` investigation. | `leancat connect` |
+| **Inline Rust Contracts & Lean 4** | Zero-overhead `/// @leancat` (`requires` / `ensures` / `invariant` / `total`) doc contracts; `lean -DwarningAsError=true` with `0 sorryAx`; `.verdict.axioms` trust receipts; `--only` per-goal LLM proof repair with frozen-spec locks. | `leancat contracts` · `leancat verify` |
+| **Aeneas Implementation Proofs** | Classifies Aeneas readiness, exports compilable pure-Rust functional cores, drives `charon` + `aeneas`, detects refinement drift, and proves contracts directly on extracted Lean 4 definitions. | `leancat aeneas --verify-impl` |
+| **CI Gate & Benchmarks** | Drop-in GitHub Composite Action (`action.yml`), SARIF upload, PR comments, `.verdict.axioms` CI gating, and a 60-case reproducible Solana benchmark harness with optional live Lean 4 proof rates. | `leancat ci` · `leancat bench` |
+
+---
 
 ## Quick Install
 
@@ -94,11 +137,9 @@ Connect any supported provider once via `leancat connect` (stored locally with s
   --lean-out .leancat/anchor-limit/Model.lean
 ```
 
-You can also install `leancat` into a Python environment via `pip install -e .` (or `pipx install .`).
-
 ## Inline `/// @leancat` Contracts, `.verdict.axioms` Receipts & Per-Goal Proof Repair
 
-Developers can annotate Solana/Anchor handlers and `#[account]` structs directly in Rust doc comments — ordinary `///` doc comments without `@leancat` are ignored so existing unannotated repositories produce zero noise:
+Annotate Solana/Anchor handlers and `#[account]` structs directly in Rust doc comments — `cargo build-sbf` ignores them completely, and ordinary `///` doc comments without `@leancat` produce zero noise:
 
 ```rust
 /// @leancat invariant { vault.balance >= 0 }
@@ -116,8 +157,8 @@ pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> { ... }
 
 - **Contract Inspection (`leancat contracts` / `/contracts`)**: Parses all `requires`, `ensures`, `invariant`, and `total` clauses and displays their compiled Lean 4 theorem signatures (or JSON envelope `leancat.contracts.v1`).
 - **Contract Alignment Checks (`CONTRACT-001`–`CONTRACT-003`)**: Detects when a Rust handler violates its declared `@leancat requires` authority/signer binding, omits range or underflow guards required by `@leancat ensures`, or deadlocks/loops despite `@leancat total`.
-- **`.verdict.axioms` Trust Receipts (`--verdict-out` / `/verdict` / `leancat ci`)**: Every Lean 4 verification emits a deterministic `leancat.verdict.axioms.v1` plaintext receipt listing the overall verdict (`VERIFIED_NO_SORRY`, `COUNTEREXAMPLE_PROVED`, or `FAILED`), SHA-256 provenance hashes, exact Lean kernel axioms per theorem (`[THEOREMS]`), external trust-boundary assumptions (`[EXTERNAL_TRUST_BOUNDARY]`), and explicit scope exclusions (`[NOT_CLAIMED]`). Written symlink-safely via `O_NOFOLLOW`.
-- **Per-Goal `--only` Verification & Proof Repair**: Pass repeatable `--only <prefix>` flags to `leancat verify` (or `/prove --only <prefix>` and `/prove --repair --only <prefix>` in the console) to focus proof checking and LLM proof repair on specific theorem names/prefixes while feeding structured Lean 4 `unsolved goals` (`hypotheses` and target `⊢` goal) into subsequent repair attempts with frozen definitions and theorem statements locked.
+- **`.verdict.axioms` Trust Receipts (`--verdict-out` / `/verdict` / `leancat ci`)**: Every Lean 4 verification emits a deterministic `leancat.verdict.axioms.v1` plaintext receipt listing the verdict (`VERIFIED_NO_SORRY`, `COUNTEREXAMPLE_PROVED`, or `FAILED`), SHA-256 provenance hashes, exact Lean kernel axioms per theorem (`[THEOREMS]`), external trust-boundary assumptions (`[EXTERNAL_TRUST_BOUNDARY]`), and explicit scope exclusions (`[NOT_CLAIMED]`). Written symlink-safely via `O_NOFOLLOW`.
+- **Per-Goal `--only` Verification & Proof Repair**: Pass repeatable `--only <prefix>` flags to `leancat verify` (or `/prove --only <prefix>` and `/prove --repair --only <prefix>` in the console) to focus proof checking and LLM proof repair on specific theorem names/prefixes while feeding structured Lean 4 `unsolved goals` (`hypotheses` and target `⊢` goal) into subsequent attempts with frozen definitions and theorem statements locked.
 
 ```sh
 # Inspect inline /// @leancat contracts and compiled Lean 4 signatures
@@ -169,6 +210,7 @@ Generate deterministic, offline, local-sandbox Rust exploit test templates for a
 ## Solana Exploit Brain (`leancat exploits` & Dynamic Retrieval)
 
 LEAN CAT ships with a curated **Solana Exploit Knowledge Base** (`EXP-WORMHOLE`, `EXP-CASHIO`, `EXP-CREMA`, `EXP-NIRVANA`, `EXP-MANGO`, `EXP-JET-RELOAD`, `EXP-CPI-RETURNDATA`, `EXP-PDA-COLLISION`, `EXP-INTROSPECTION`, `EXP-TOKEN2022`, `EXP-ZEROCOPY`, `EXP-VEC-CU-DOS`). During every Solana audit:
+
 - The retriever scores each playbook against comment/string-masked Rust Program IR (`ir.masked_files`, accounts structs, state structs, instructions, and Cargo manifests) and records matching playbooks in `audit.json`, `REPORT.md`, and `report.html`.
 - When running `--llm` / `--agentic` across any BYOK provider (Gemini, Claude, OpenAI, OpenRouter, Ollama, Codex), matched post-mortem audit checklists are injected into both Specialist Auditor prompts while their `false_positive_guardrails` are injected into the Adversarial Skeptic prompt to suppress false alarms on safe code.
 
@@ -282,28 +324,30 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 ./leancat console --open evals/solana/vault-auth-vuln
 ```
 
-Inside the console:
-- `/connect` — interactive BYOK wizard (Google Gemini, Anthropic, OpenAI, OpenRouter, Ollama, Codex) with hidden `getpass` key entry and optional role (`default`, `skeptic`, `prover`)
-- `/config` / `/doctor` — inspect masked BYOK config, cross-model routes, Lean 4 toolchain, and git status
-- `/open <path|github-url>` — ingest and audit any local Solana/Lean repo, `.rs`/`.lean` files, or GitHub URL
-- `/audit --llm` / `/audit --agentic` — run multi-pass LLM audit (and read-only agentic investigation) using your configured BYOK auditor + skeptic routes
-- `/findings` / `/finding LC-001` — browse and drill into findings, root causes, attack scenarios, skeptic notes, and Rust patches
-- `/surface` — inspect the Solana Attack-Surface Privilege Matrix, state mutations, and Readiness Grade
-- `/graph [--json]` — inspect the open workspace's cross-file call graph, shared state writers/readers, PDA namespaces, and propagated helper guards
-- `/poc [LC-001 ...] [--harness litesvm|anchor|program-test] [--out <dir>] [--force]` — generate, inspect, and optionally export offline local-sandbox exploit PoC templates for open workspace findings
-- `/contracts` — display parsed inline `/// @leancat` Rust contracts (`requires` / `ensures` / `invariant` / `total`) and compiled Lean 4 signatures for the open workspace
-- `/exploits [query]` — browse historic Solana exploit playbooks, search by keyword/rule, or (with no query inside an open workspace) inspect the post-mortems matched to THIS workspace's attack surface
-- `/aeneas [--verify-impl] [--extracted-lean-dir <dir>]` — inspect Aeneas Rust-to-Lean 4 extraction readiness, refactor hints, toolchain status, or run implementation proof verification
-- `/bench [--suite <name>] [--verify-lean] [--json]` — run the Solana security benchmark suite and view precision/recall/F1/FPR metrics
-- `/propose` / `/toggle FV-001` — inspect and select proposed Lean 4 verification targets
-- `/approve` / `/prove` / `/prove --only <prefix>` / `/prove --repair --only <prefix>` — SHA-256 approve the exact proposal and run Lean 4 verification (optionally filtered by theorem prefix and/or with per-goal LLM proof-repair)
-- `/verdict [out_path]` — print the `.verdict.axioms` trust receipt after `/prove`, or export it symlink-safely to `out_path`
-- `/export report.html` — save an HTML5, Markdown, SARIF 2.1.0, or JSON dossier
-- `/case cedar|marble|quartz|slate`, `/evidence 1`, `/help`, `/quit` — built-in synthetic formal-methods demos
+| Command | Purpose |
+| :--- | :--- |
+| `/connect` · `/config` · `/doctor` | Configure masked BYOK providers/roles (`default`, `skeptic`, `prover`) and inspect Lean 4 / git / Aeneas status |
+| `/open <path\|github-url>` | Ingest and audit any local Solana/Lean repo, `.rs`/`.lean` files, or GitHub URL |
+| `/audit --llm` · `/audit --agentic` | Run multi-pass BYOK specialist audit + cross-model Adversarial Skeptic (+ read-only tool loop) |
+| `/findings` · `/finding LC-001` | Browse findings, root causes, attack scenarios, skeptic notes, and Rust patches |
+| `/surface` | Inspect the Solana Attack-Surface Privilege Matrix, state mutations, and Readiness Grade |
+| `/graph [--json]` | Inspect cross-file call edges, shared state writers/readers, PDA namespaces, and propagated helper guards |
+| `/poc [LC-001 ...] [--harness ...]` | Generate, preview, and export offline LiteSVM / Anchor / program-test exploit PoCs |
+| `/contracts` | Display parsed inline `/// @leancat` Rust contracts and compiled Lean 4 signatures |
+| `/exploits [query]` | Browse historic Solana exploit playbooks or view playbooks matched to the open workspace |
+| `/aeneas [--verify-impl]` | Inspect Aeneas readiness, refactor hints, or verify contracts against extracted Lean 4 |
+| `/bench [--suite <name>]` | Run the Solana security & Lean 4 benchmark suite |
+| `/propose` · `/toggle FV-001` | Review and toggle proposed Lean 4 verification targets |
+| `/approve` · `/prove [--only <prefix>] [--repair]` | SHA-256 approve the exact proposal and run Lean 4 verification / per-goal proof repair |
+| `/verdict [out_path]` | Print or symlink-safely export the `.verdict.axioms` trust receipt |
+| `/export report.html` | Save an HTML5, Markdown, SARIF 2.1.0, or JSON dossier |
+| `/case cedar\|marble\|quartz\|slate` | Built-in synthetic formal-methods demos (`/evidence 1`, `/help`, `/quit`) |
 
-## Deterministic Detectors (45 Solana + 3 Contract + 7 Lean 4)
+## Deterministic Detector Catalog (55 Rules)
 
-### Solana / Anchor / DeFi Detectors (`SOL-001`–`SOL-025`)
+<details>
+<summary><strong>Solana / Anchor / DeFi Detectors (<code>SOL-001</code>–<code>SOL-025</code>)</strong></summary>
+
 - `SOL-001` Missing signer verification on authority/privileged accounts
 - `SOL-002` Unchecked `AccountInfo` / `UncheckedAccount` without `/// CHECK:` or owner/address bounds
 - `SOL-003` Missing authority binding (`has_one` / ownership constraint between state and signer)
@@ -330,7 +374,11 @@ Inside the console:
 - `SOL-024` Single-step authority/ownership transfer without two-step accept or non-default check
 - `SOL-025` Cross-instruction missing pause/freeze guard on protocol state (`verify_in_lean`)
 
-### Native Solana & Pinocchio Detectors (`SOL-026`–`SOL-031`)
+</details>
+
+<details>
+<summary><strong>Native Solana &amp; Pinocchio Detectors (<code>SOL-026</code>–<code>SOL-031</code>)</strong></summary>
+
 - `SOL-026` Missing `.is_signer` check on privileged/authority native `AccountInfo` / Pinocchio `AccountView`
 - `SOL-027` Missing `.owner == program_id` / `.is_owned_by(program_id)` ownership check before deserializing or mutating state
 - `SOL-028` Missing `.is_writable` check before `try_borrow_mut_data`, `try_borrow_mut_lamports`, or `borrow_mut_data_unchecked`
@@ -338,7 +386,11 @@ Inside the console:
 - `SOL-030` Unchecked `instruction_data` indexing without `.len()` / `split_first()` / `.get()` bounds guard (panic DoS)
 - `SOL-031` Unsafe Pinocchio / native unchecked mutable borrow (`borrow_mut_data_unchecked`, `borrow_mut_lamports_unchecked`, `transmute`) without `.key() !=` aliasing guard
 
-### Real-World Post-Mortem Exploit Detectors (`SOL-032`–`SOL-041`)
+</details>
+
+<details>
+<summary><strong>Real-World Post-Mortem Exploit Detectors (<code>SOL-032</code>–<code>SOL-041</code>)</strong></summary>
+
 - `SOL-032` Wormhole-class deprecated `load_instruction_at` or spoofable instructions sysvar lacking `sysvar::instructions::ID` verification
 - `SOL-033` Cashio-class broken root-of-trust chain on unconstrained nested collateral/pool/mint accounts
 - `SOL-034` Crema-class unvalidated tick/fee/reward/position account not bound to its pool/market
@@ -350,18 +402,30 @@ Inside the console:
 - `SOL-040` Zero-copy / `AccountLoader` hazards (`.load_mut()` on `init` account instead of `.load_init()`, or unchecked `bytemuck` cast)
 - `SOL-041` Unbounded on-chain `Vec` push/iteration compute-unit exhaustion DoS (`verify_in_lean`)
 
-### Cross-File Workspace Graph Detectors (`SOL-042`–`SOL-045`)
+</details>
+
+<details>
+<summary><strong>Cross-File Workspace Graph Detectors (<code>SOL-042</code>–<code>SOL-045</code>)</strong></summary>
+
 - `SOL-042` Cross-file PDA seed collision across separate instruction modules lacking distinct domain tags
 - `SOL-043` Cross-file shared-state write / authority / pause guard asymmetry across mutating instructions
 - `SOL-044` Cross-file unvalidated CPI program `AccountInfo` passed into a helper invoking `invoke` / `invoke_signed`
 - `SOL-045` Cross-file unsafe account closure & revival hazard where one instruction drains lamports without discriminator zeroing and another reuses the account without a closed check
 
-### Inline Contract Alignment Detectors (`CONTRACT-001`–`CONTRACT-003`)
+</details>
+
+<details>
+<summary><strong>Inline Contract Alignment Detectors (<code>CONTRACT-001</code>–<code>CONTRACT-003</code>)</strong></summary>
+
 - `CONTRACT-001` Declared `@leancat requires` signer/authority relation missing strict Rust signer or authority binding (`verify_in_lean`)
 - `CONTRACT-002` Declared `@leancat ensures` numeric range or balance-subtraction guard missing in Rust handler (`verify_in_lean`)
 - `CONTRACT-003` Declared `@leancat total` handler is vacuous/deadlocked or contains an unbounded loop (`verify_in_lean`)
 
-### Lean 4 Soundness & Trust-Boundary Detectors (`LEAN-001`–`LEAN-007`)
+</details>
+
+<details>
+<summary><strong>Lean 4 Soundness &amp; Trust-Boundary Detectors (<code>LEAN-001</code>–<code>LEAN-007</code>)</strong></summary>
+
 - `LEAN-001` Unproved `sorry` / `admit` placeholders (`sorryAx`)
 - `LEAN-002` Custom `axiom` declarations expanding the trust boundary
 - `LEAN-003` Kernel escapes (`@[implemented_by]`, `@[extern]`, `native_decide`, `unsafe`)
@@ -370,7 +434,9 @@ Inside the console:
 - `LEAN-006` Missing `#print axioms` verification gate in proof suites
 - `LEAN-007` Missing pinned `lean-toolchain` in multi-file Lean projects
 
-## Tests & Paired Solana Benchmark
+</details>
+
+## Tests & Verification
 
 ```sh
 python3 -m unittest -v
@@ -379,11 +445,12 @@ python3 scripts/test-console.py
 ./scripts/check-demo.sh queue
 ```
 
-The paired benchmark in `evals/solana/` verifies both recall on vulnerable Anchor/DeFi programs (`*-vuln`) and zero false positives on their fixed counterparts (`*-fixed`), plus live Lean 4 proof, counterexample, and proof-repair checks.
+The paired benchmark in `evals/solana/` verifies both recall on vulnerable Anchor/DeFi/Native/Pinocchio/multi-file programs (`*-vuln`) and zero false positives on their fixed counterparts (`*-fixed` / `*-safe`), plus live Lean 4 proof, counterexample, Aeneas implementation proof, and proof-repair checks.
 
 ## Scope & Epistemic Boundaries
 
 LEAN CAT strictly separates **static/LLM security audits**, **abstract Lean 4 state-model proofs**, and **compiler-extracted Rust proofs**:
+
 - Security audits never claim formal correctness or deployment certification.
 - Lean 4 checks forbid `sorryAx`, custom `axiom`, `unsafe`, and `implemented_by`, verify frozen theorem statements byte-for-byte during `--repair`, and explicitly distinguish `implementation_link: "abstract_model_synthesized_from_ir"` from compiler-extracted Aeneas implementation proofs (`implementation_link: "aeneas_extracted_rust_implementation"` / `"aeneas_llbc_extracted_rust"`).
-- Built-in synthetic demos (`cedar`, `marble`, `quartz`, `slate`) and legacy `inputs`/`plan`/`inspect`/`approve`/`check-approval`/`prove-fixture` commands remain fully supported (`plan` always requires explicit `--allow-model-input`).
+- Built-in synthetic demos (`cedar`, `marble`, `quartz`, `slate`) and fixture commands (`inputs`/`plan`/`inspect`/`approve`/`check-approval`/`prove-fixture`) remain fully supported (`plan` always requires explicit `--allow-model-input`).
