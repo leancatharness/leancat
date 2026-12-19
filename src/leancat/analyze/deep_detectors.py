@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
-from leancat.analyze.detectors import AuditFinding, EvidenceRef, SEVERITY_ORDER
+from leancat.analyze.detectors import AuditFinding, EvidenceRef, SEVERITY_ORDER, _fn_impl_struct_name
 from leancat.analyze.rust_parser import AccountField, AccountsStruct, FunctionItem, ProgramIR, StateStruct
 
 PAUSE_FIELD_NAMES = frozenset({
@@ -22,7 +22,19 @@ SYSVAR_NAME_RE = re.compile(
     r"(?:^|_)(?:clock|rent|instructions|sysvar|slot_hashes|epoch_schedule|stake_history|recent_blockhashes|ix_sysvar)(?:$|_)",
     re.IGNORECASE,
 )
-SYSVAR_NON_SYSVAR_HINTS = ("payer", "recipient", "destination", "receiver", "refund", "treasury", "vault")
+SYSVAR_NON_SYSVAR_HINTS = (
+    "payer",
+    "recipient",
+    "destination",
+    "receiver",
+    "refund",
+    "treasury",
+    "vault",
+    "collector",
+    "beneficiary",
+    "fee",
+    "wallet",
+)
 
 USER_STATE_HINTS = frozenset({
     "user",
@@ -106,7 +118,7 @@ ACCEPT_AUTH_HANDLER_RE = re.compile(
     re.IGNORECASE,
 )
 
-INIT_HANDLER_RE = re.compile(r"^(?:init|initialize|create|new)(?:$|_)", re.IGNORECASE)
+INIT_HANDLER_RE = re.compile(r"(?:^(?:init|initialize|create|new)(?:$|_)|(?:^|_)(?:init|initialize)$)", re.IGNORECASE)
 
 PAUSE_MGMT_HANDLER_RE = re.compile(
     r"(?:^|_)(?:pause|unpause|set_pause|set_paused|toggle_pause|freeze|unfreeze|"
@@ -334,8 +346,8 @@ def _check_realloc_hazards(ir: ProgramIR) -> List[AuditFinding]:
         if fn.is_pure_math:
             continue
         body = fn.masked_body
-        m_false = re.search(r"\.realloc\s*\([^,\n]+,\s*false\s*\)", body)
-        if m_false:
+        m_false = re.search(r"\.realloc\s*\(\s*([^,\n]+),\s*false\s*\)", body)
+        if m_false and m_false.group(1).strip() != "0":
             line = _body_line(fn, m_false.start())
             findings.append(
                 AuditFinding(
@@ -398,6 +410,14 @@ def _check_unvalidated_sysvar(ir: ProgramIR) -> List[AuditFinding]:
             if not SYSVAR_NAME_RE.search(lname):
                 continue
             if "sysvar" not in lname and any(h in lname for h in SYSVAR_NON_SYSVAR_HINTS):
+                continue
+            # Skip accounts explicitly used as `close = <field>` lamport recipients in the same struct
+            is_close_target = any(
+                bool(re.search(rf"\bclose\s*=\s*{re.escape(f.name)}\b", "\n".join(peer.raw_attrs)))
+                for peer in s.fields
+                if peer.name != f.name
+            )
+            if is_close_target:
                 continue
 
             constraints_blob = " ".join(f.constraints)
@@ -1265,7 +1285,10 @@ def _check_token2022_transfer_fee(ir: ProgramIR) -> List[AuditFinding]:
             continue
         body = fn.masked_body
         file_src = ir.masked_files.get(fn.file, "")
-        struct = ir.accounts_structs.get(fn.context_struct or "")
+        ctx_name = fn.context_struct or ""
+        if ctx_name == "Self":
+            ctx_name = _fn_impl_struct_name(ir, fn) or ""
+        struct = ir.accounts_structs.get(ctx_name)
         uses_token_2022_ctx = (
             cargo_uses_2022
             or "token_interface" in file_src
@@ -1483,7 +1506,10 @@ def _check_single_step_authority_transfer(ir: ProgramIR) -> List[AuditFinding]:
     for fn in ir.instructions:
         if INIT_HANDLER_RE.search(fn.name) or ACCEPT_AUTH_HANDLER_RE.search(fn.name):
             continue
-        struct = ir.accounts_structs.get(fn.context_struct or "")
+        ctx_name = fn.context_struct or ""
+        if ctx_name == "Self":
+            ctx_name = _fn_impl_struct_name(ir, fn) or ""
+        struct = ir.accounts_structs.get(ctx_name)
         if struct and any(f.is_init or f.is_init_if_needed for f in struct.fields):
             # Creating/initializing a fresh account is not an authority transfer
             if not AUTH_TRANSFER_HANDLER_RE.search(fn.name):

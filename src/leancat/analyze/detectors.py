@@ -307,12 +307,114 @@ def has_tail_return_expr(masked_body: str) -> bool:
     return True
 
 
+def _impl_blocks_in_file(masked: str) -> List[Tuple[int, int, str]]:
+    """Return `(start_line, end_line, struct_name)` for `impl StructName { ... }` blocks."""
+    out: List[Tuple[int, int, str]] = []
+    impl_re = re.compile(
+        r"\bimpl\b\s*(?:<[^>]*>\s*)?"
+        r"(?:(?:[A-Za-z0-9_:]+(?:<[^>]*>)?)\s+for\s+)?"
+        r"(?:[A-Za-z0-9_]+::)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*"
+        r"(?:where\b[^{]*)?\{"
+    )
+    for m in impl_re.finditer(masked):
+        open_idx = m.end() - 1
+        depth = 0
+        close_idx = -1
+        for idx in range(open_idx, len(masked)):
+            ch = masked[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    close_idx = idx
+                    break
+        if close_idx != -1:
+            lo = masked.count("\n", 0, m.start()) + 1
+            hi = masked.count("\n", 0, close_idx) + 1
+            out.append((lo, hi, m.group(1)))
+    return out
+
+
+def _fn_impl_struct_name(ir: ProgramIR, fn: FunctionItem) -> Optional[str]:
+    cache = getattr(ir, "_det_impl_blocks_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(ir, "_det_impl_blocks_cache", cache)
+    blocks = cache.get(fn.file)
+    if blocks is None:
+        blocks = _impl_blocks_in_file(ir.masked_files.get(fn.file, ""))
+        cache[fn.file] = blocks
+    for lo, hi, sname in blocks:
+        if lo < fn.start_line <= hi:
+            return sname
+    return None
+
+
+def _leading_access_control_methods(ir: ProgramIR, fn: FunctionItem) -> List[str]:
+    """Extract method names invoked via `#[access_control(ctx.accounts.<method>(...))]` above `fn`."""
+    masked = ir.masked_files.get(fn.file, "")
+    if not masked:
+        return []
+    lines = masked.splitlines()
+    lo = max(0, fn.start_line - 6)
+    hi = max(0, fn.start_line - 1)
+    header = "\n".join(lines[lo:hi])
+    methods: List[str] = []
+    for m in re.finditer(
+        r"#\[\s*access_control\s*\([^)]*?(?:ctx\.accounts|self)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        header,
+        re.DOTALL,
+    ):
+        methods.append(m.group(1))
+    return methods
+
+
 def _linked_instructions(ir: ProgramIR, struct_name: str) -> List[FunctionItem]:
-    return [fn for fn in ir.instructions if fn.context_struct == struct_name]
+    out: List[FunctionItem] = []
+    for fn in ir.instructions:
+        if fn.context_struct == struct_name:
+            out.append(fn)
+        elif fn.context_struct == "Self" and _fn_impl_struct_name(ir, fn) == struct_name:
+            out.append(fn)
+    return out
 
 
 def _instruction_bodies(ir: ProgramIR, struct_name: str) -> str:
-    return "\n".join(fn.masked_body for fn in _linked_instructions(ir, struct_name))
+    linked = _linked_instructions(ir, struct_name)
+    bodies = [fn.masked_body for fn in linked]
+
+    # Include Anchor `#[access_control(ctx.accounts.<method>(...))]` or direct `ctx.accounts.<method>(...)`
+    # validation methods on `impl <struct_name>` ONLY when EVERY linked instruction invokes them.
+    if linked:
+        struct = ir.accounts_structs.get(struct_name)
+        impl_methods: Dict[str, FunctionItem] = {}
+        if struct is not None:
+            for fn in ir.functions:
+                if fn.file == struct.file and not fn.is_instruction:
+                    if _fn_impl_struct_name(ir, fn) == struct_name:
+                        impl_methods[fn.name] = fn
+        if impl_methods:
+            # Exclude thin `lib.rs` dispatchers that merely delegate to an `impl <Struct>` instruction
+            real_linked = [
+                fn for fn in linked
+                if not (
+                    struct is not None
+                    and fn.file != struct.file
+                    and re.search(rf"\b{re.escape(struct_name)}::[A-Za-z_][A-Za-z0-9_]*\s*\(", fn.masked_body)
+                )
+            ] or linked
+            common_methods: Optional[set] = None
+            for fn in real_linked:
+                invoked = set(_leading_access_control_methods(ir, fn))
+                for m in re.finditer(r"\bctx\.accounts\.([A-Za-z_][A-Za-z0-9_]*)\s*\(", fn.masked_body):
+                    invoked.add(m.group(1))
+                invoked &= set(impl_methods.keys())
+                common_methods = invoked if common_methods is None else (common_methods & invoked)
+            for mname in sorted(common_methods or ()):
+                bodies.append(impl_methods[mname].masked_body)
+
+    return "\n".join(bodies)
 
 
 def _check_missing_signer(ir: ProgramIR) -> List[AuditFinding]:
@@ -785,31 +887,119 @@ ARITH_BINOP_RE = re.compile(
 )
 
 
+_ARITH_IGNORED_LHS = frozenset({
+    "return",
+    "let",
+    "const",
+    "type",
+    "pub",
+    "fn",
+    "use",
+    "mod",
+    "if",
+    "else",
+    "match",
+    "as",
+    "mut",
+    "ref",
+    "in",
+    "unsafe",
+    "move",
+    "where",
+    "while",
+    "for",
+})
+
+_SIZE_HELPER_FN_NAMES = frozenset({
+    "size",
+    "space",
+    "packed_len",
+    "serialized_size",
+    "account_size",
+    "calc_size",
+    "realloc_if_needed",
+})
+
+_LAYOUT_EXPR_RE = re.compile(
+    r"\b(?:INIT_SPACE|DISCRIMINATOR\.len|TLV_HEADER_LEN|TLV_START_INDEX|BASE_LEN|"
+    r"IX_HEADER_SIZE|NUM_ENTRIES_SIZE|ENTRY_SIZE|expected_data(?:_len)?|expected_accounts|bound_count)\b|"
+    r"Vec::with_capacity\s*\("
+)
+
+_LOG_LINE_RE = re.compile(r"^\s*(?:msg|println|eprintln|format|debug_assert|debug_assert_eq|emit)!\s*\(")
+
+
+def _is_guarded_subtraction(lhs: str, rhs: str, lines: Sequence[str], idx: int) -> bool:
+    """Return True if `lhs - rhs` is guarded by an explicit `lhs < rhs` / `lhs >= rhs` check."""
+    le = re.escape(lhs)
+    re_rhs = re.escape(rhs)
+    cur = lines[idx]
+    # Same-line short-circuit guard: `offset < CONST || ... (offset - CONST)` or `offset >= CONST && ...`
+    if re.search(rf"\b{le}\s*(?:<|<=)\s*{re_rhs}\b[^;\n]*\|\||\b{le}\s*(?:>=|>)\s*{re_rhs}\b[^;\n]*&&", cur):
+        return True
+    # Preceding lines early-return guard: `if index < self.static_accounts.len() { return ...; }`
+    window = "\n".join(lines[max(0, idx - 6) : idx])
+    if re.search(rf"\bif\s+{le}\s*(?:<|<=)\s*{re_rhs}\b", window) and re.search(r"\breturn\b|\bErr\s*\(|\bfalse\b", window):
+        return True
+    return False
+
+
 def _check_unchecked_arithmetic(ir: ProgramIR) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
     has_release_checks = any(c.has_release_overflow_checks for c in ir.cargo_summaries)
     for fn in ir.functions:
         if not (fn.is_instruction or fn.is_pure_math or "Result" in fn.return_type):
             continue
+        if fn.name in _SIZE_HELPER_FN_NAMES and not fn.is_instruction:
+            continue
+        is_library_file = ir.file_crate_kinds.get(fn.file) == "library"
         lines = fn.masked_body.splitlines()
         orig_lines = fn.body.splitlines()
         body_start = fn.body_start_line if fn.body_start_line > 0 else (fn.end_line - fn.masked_body.count("\n"))
         found_lines: List[Tuple[int, str]] = []
         for idx, mline in enumerate(lines):
-            # Ignore range expressions like 1..=100, arrow ->, attributes, use statements
+            # Skip pure logging/formatting lines
+            if _LOG_LINE_RE.match(mline):
+                continue
+            # Ignore range expressions like 1..=100, arrow ->, attributes, raw pointers `*mut`/`*const`, unary derefs
             cleaned = re.sub(r"->", "  ", mline)
             cleaned = re.sub(r"\.\.=?", "  ", cleaned)
             cleaned = re.sub(r"#\[[^\]]*\]", "", cleaned)
+            cleaned = re.sub(r"\*\s*(?:mut|const)\b", "  ", cleaned)
+            cleaned = re.sub(r"&\s*(?:mut\s+)?\*+", "  ", cleaned)
+            cleaned = re.sub(r"(?<![A-Za-z0-9_.)])\*+\s*(?=[A-Za-z_(])", "  ", cleaned)
             if "checked_" in cleaned or "saturating_" in cleaned:
                 continue
             match = ARITH_BINOP_RE.search(cleaned)
             if not match:
                 continue
             lhs, op, rhs = match.group(1), match.group(2), match.group(3)
-            # Ignore Rust type keywords or negative literal signs after return/comma
-            if lhs in {"return", "let", "const", "type", "pub", "fn", "use", "mod", "if", "else", "match"}:
+            # Ignore Rust keywords or negative literal signs after return/comma
+            if lhs in _ARITH_IGNORED_LHS:
                 continue
             if op == "-" and rhs.isdigit() and lhs in {"", "return"}:
+                continue
+            # Division by a non-zero integer constant literal >= 2 (or LAMPORTS_PER_SOL) on unsigned values
+            # cannot overflow or divide by zero (keep if rhs is 0 or a variable)
+            if op == "/" and (
+                (rhs.isdigit() and int(rhs) >= 2 and not re.search(r"\bi(?:8|16|32|64|128|size)\b", mline))
+                or rhs == "LAMPORTS_PER_SOL"
+            ):
+                # Only skip if there's no OTHER unchecked arithmetic operator on this line
+                rest_line = cleaned[: match.start()] + " " + cleaned[match.end() :]
+                if not ARITH_BINOP_RE.search(rest_line):
+                    continue
+            # Skip pure account/buffer layout sizing expressions (INIT_SPACE, DISCRIMINATOR.len(), TLV constants, Vec::with_capacity)
+            if _LAYOUT_EXPR_RE.search(mline):
+                continue
+            # Skip library-only low-level buffer/pointer/TLV/loop-index arithmetic (keep financial math!)
+            if is_library_file and (
+                re.search(r"\b(?:data_len|buffer_len|tail_len|offset|size_of)\b", mline)
+                or (op == "+=" and rhs == "1" and lhs in {"i", "j", "k", "idx", "index"})
+            ):
+                continue
+            # Skip bounds-guarded subtraction (`if index < len { return ... } let index = index - len;`)
+            if op == "-" and _is_guarded_subtraction(lhs, rhs, lines, idx):
                 continue
             abs_line = body_start + idx
             snippet = orig_lines[idx].strip() if idx < len(orig_lines) else ""
@@ -856,7 +1046,10 @@ def _check_unchecked_arithmetic(ir: ProgramIR) -> List[AuditFinding]:
 def _check_cargo_overflow_checks(ir: ProgramIR) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
     for cargo in ir.cargo_summaries:
-        if not (cargo.uses_anchor or cargo.uses_solana_program or cargo.has_release_section):
+        # Pure library/SDK crates, CLI/client crates, and virtual workspace roots are not compiled as on-chain SBF programs
+        if cargo.crate_kind in {"library", "cli_client", "workspace_root"} and not cargo.is_program_crate:
+            continue
+        if not (cargo.is_program_crate or cargo.uses_anchor or cargo.uses_solana_program or cargo.has_release_section):
             continue
         if cargo.has_release_overflow_checks:
             continue
@@ -899,26 +1092,144 @@ _INT_INFO: Dict[str, Tuple[bool, int]] = {
 _KNOWN_U8_NAMES = frozenset({"bump", "decimals"})
 
 
+def _crate_type_index(ir: ProgramIR) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, str]]:
+    """Index unambiguous struct field types, local `enum` repr types, and function integer return types."""
+    cached = getattr(ir, "_det_type_index_cache", None)
+    if cached is not None:
+        return cached
+
+    enum_reprs: Dict[str, str] = {}
+    field_types: Dict[str, Optional[str]] = {}
+    fn_ret_types: Dict[str, Optional[str]] = {}
+
+    # 1. Index local enums (and any #[repr(u8/u16/u32/u64)] attribute)
+    enum_re = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+([A-Z][A-Za-z0-9_]*)\b")
+    for masked in ir.masked_files.values():
+        for m in enum_re.finditer(masked):
+            ename = m.group(1)
+            header = masked[max(0, m.start() - 180) : m.start()]
+            rm = re.search(r"#\[\s*repr\s*\(\s*(u8|u16|u32|u64|usize|i8|i16|i32|i64)\s*\)\s*\]", header)
+            enum_reprs[ename] = rm.group(1) if rm else "u8"
+
+    # 2. Index struct fields across all Rust files (covers non-Anchor structs like SPL StakePool/Fee/BigVec)
+    struct_re = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+[A-Z][A-Za-z0-9_]*[^{;]*\{")
+    field_re = re.compile(
+        r"\b(?:pub(?:\s*\([^)]*\))?\s+)?([a-z_][A-Za-z0-9_]*)\s*:\s*"
+        r"(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|bool|(?:[A-Za-z0-9_]+::)*([A-Z][A-Za-z0-9_]*))\s*,"
+    )
+    for masked in ir.masked_files.values():
+        for sm in struct_re.finditer(masked):
+            open_idx = sm.end() - 1
+            depth = 0
+            close_idx = -1
+            for idx in range(open_idx, len(masked)):
+                if masked[idx] == "{":
+                    depth += 1
+                elif masked[idx] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = idx
+                        break
+            if close_idx == -1:
+                continue
+            sbody = masked[open_idx + 1 : close_idx]
+            for fm in field_re.finditer(sbody):
+                fname, ftype, enum_cand = fm.group(1), fm.group(2), fm.group(3)
+                norm_t: Optional[str] = None
+                if ftype in _INT_INFO:
+                    norm_t = ftype
+                elif ftype == "bool":
+                    norm_t = "u8"
+                elif enum_cand and enum_cand in enum_reprs:
+                    norm_t = enum_reprs[enum_cand]
+                if norm_t is None:
+                    continue
+                key = f".{fname}"
+                if key not in field_types:
+                    field_types[key] = norm_t
+                elif field_types[key] != norm_t:
+                    field_types[key] = None  # Ambiguous across structs
+
+    # 3. Index function return integer types (including `Result<T, E>` / `Option<T>`)
+    int_ret_re = re.compile(
+        r"^(?:(?:core::result::|std::result::)?Result\s*<\s*|(?:core::option::|std::option::)?Option\s*<\s*)?"
+        r"(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|bool)\b"
+    )
+    for fn in ir.functions:
+        rt = fn.return_type.strip()
+        m_rt = int_ret_re.match(rt)
+        if not m_rt:
+            continue
+        norm_rt = "u8" if m_rt.group(1) == "bool" else m_rt.group(1)
+        if fn.name not in fn_ret_types:
+            fn_ret_types[fn.name] = norm_rt
+        elif fn_ret_types[fn.name] != norm_rt:
+            fn_ret_types[fn.name] = None
+
+    clean_fields = {k: v for k, v in field_types.items() if v is not None}
+    clean_fns = {k: v for k, v in fn_ret_types.items() if v is not None}
+    result = (clean_fields, enum_reprs, clean_fns)
+    setattr(ir, "_det_type_index_cache", result)
+    return result
+
+
 def _infer_fn_var_types(ir: ProgramIR, fn: FunctionItem) -> Dict[str, str]:
-    types: Dict[str, str] = {}
-    # Parameter annotations: `name: u64`
+    struct_fields, enum_reprs, fn_ret_types = _crate_type_index(ir)
+    types: Dict[str, str] = dict(struct_fields)
+    for fn_name, rt in fn_ret_types.items():
+        types[f"fn:{fn_name}"] = rt
+
+    # Parameter annotations: `name: u64`, `name: bool`, `name: SomeEnum`
     for m in re.finditer(
-        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)\b",
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:&?\s*(?:mut\s+)?)?"
+        r"(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|bool|(?:[A-Za-z0-9_]+::)*([A-Z][A-Za-z0-9_]*))\b",
         fn.params,
     ):
-        types[m.group(1)] = m.group(2)
+        pname, ptype, enum_cand = m.group(1), m.group(2), m.group(3)
+        if ptype in _INT_INFO:
+            types[pname] = ptype
+        elif ptype == "bool":
+            types[pname] = "u8"
+        elif enum_cand and enum_cand in enum_reprs:
+            types[pname] = enum_reprs[enum_cand]
+
     # Local let annotations: `let x: u128 = ...`
     for m in re.finditer(
-        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)\b",
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*"
+        r"(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|bool)\b",
         fn.masked_body,
     ):
-        types[m.group(1)] = m.group(2)
-    # Local assignments from `u128::from(...)` / `i64::try_from(...)` / `ctx.bumps.x`
+        types[m.group(1)] = "u8" if m.group(2) == "bool" else m.group(2)
+
+    # Local assignments from `u128::from(...)` / `u32::from_le_bytes(...)` / `u32::try_from_slice(...)` / `i64::try_from(...)`
     for m in re.finditer(
-        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)::(?:from|try_from)\b",
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+        r"(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)::(?:from|try_from|try_from_slice|from_le_bytes|from_be_bytes|from_ne_bytes)\b",
         fn.masked_body,
     ):
         types.setdefault(m.group(1), m.group(2))
+    # Local assignments from `.len()` or `size_of::<...>()` -> `usize`
+    for m in re.finditer(
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;\n]*(?:\.len\s*\(\s*\)|\bsize_of\s*::\s*<[^>]+>\s*\(\s*\))",
+        fn.masked_body,
+    ):
+        types.setdefault(m.group(1), "usize")
+    # Local assignments from `let x = expr.method(...)` where crate method has unambiguous integer return type
+    for m in re.finditer(
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;\n]*\.([a-z_][A-Za-z0-9_]*)\s*\(",
+        fn.masked_body,
+    ):
+        rt = types.get(f"fn:{m.group(2)}")
+        if rt:
+            types.setdefault(m.group(1), rt)
+    # Local assignments from `let x = ...field;` where RHS accesses known struct field
+    for m in re.finditer(
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^;\n]*\.([a-z_][A-Za-z0-9_]*)\s*;",
+        fn.masked_body,
+    ):
+        ft = types.get(f".{m.group(2)}")
+        if ft:
+            types.setdefault(m.group(1), ft)
     for m in re.finditer(
         r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*ctx\.bumps\.[A-Za-z_][A-Za-z0-9_]*\b",
         fn.masked_body,
@@ -930,25 +1241,129 @@ def _infer_fn_var_types(ir: ProgramIR, fn: FunctionItem) -> Dict[str, str]:
             ft = sf.raw_type.strip()
             if ft in _INT_INFO:
                 types.setdefault(f".{sf.name}", ft)
+            elif ft == "bool":
+                types.setdefault(f".{sf.name}", "u8")
     return types
 
 
-def _is_lossless_cast(prefix: str, dst_type: str, var_types: Dict[str, str]) -> bool:
+def _is_lossless_cast(
+    prefix: str,
+    dst_type: str,
+    var_types: Dict[str, str],
+    preceding_body: str = "",
+) -> bool:
     """Return True iff the cast expression immediately preceding `as <dst_type>` is provably lossless widening."""
     dst_signed, dst_bits = _INT_INFO[dst_type]
     lhs = prefix.rstrip()
-    # Strip trailing unmatched closing parens wrapping a simple token e.g. `(bump)`
+
+    # Pointer-to-address & uppercase size/address constant casts (`*const _ as u64`, `as_ptr() as usize`, `MAX_HEAP_LENGTH as usize`)
+    if not dst_signed and dst_bits >= 64:
+        if re.search(
+            r"\*\s*(?:const|mut)\s+[^,;]+$|\.(?:as_ptr|as_mut_ptr)\s*\(\s*\)$|"
+            r"\b[A-Z][A-Z0-9_]*(?:ADDRESS|LENGTH|LEN|SIZE|OFFSET|CAPACITY)\b$",
+            lhs,
+        ):
+            return True
+
+    # Strip trailing unmatched closing parens wrapping a simple expression e.g. `(bump)` or `*(... as *const u64)`
     if lhs.endswith(")"):
-        # Find matching '(' on this line
+        # Check dereferenced typed pointer `*(... as *const u64)` -> src_type = u64
+        deref_ptr_m = re.search(
+            r"\*\s*\([^()]*\bas\s+\*(?:const|mut)\s+(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)\s*\)$",
+            lhs,
+        )
+        if deref_ptr_m:
+            src_signed, src_bits = _INT_INFO[deref_ptr_m.group(1)]
+            if not src_signed and not dst_signed:
+                return src_bits <= dst_bits
+            if src_signed and dst_signed:
+                return src_bits <= dst_bits
+            if not src_signed and dst_signed:
+                return src_bits < dst_bits
+            return False
+
+        # Check `*.len()` -> `usize` (64-bit unsigned on Solana SBF/BPF)
+        if re.search(r"\.len\s*\(\s*\)$", lhs):
+            if not dst_signed and dst_bits >= 64:
+                return True
+            if dst_signed and dst_bits > 64:
+                return True
+
+        # Check `size_of::<T>()` / `align_of::<T>()` -> fits in u32/u64/usize/u128
+        if re.search(r"\b(?:size_of|align_of)\s*::\s*<[^>]+>\s*\(\s*\)$", lhs):
+            if not dst_signed and dst_bits >= 32:
+                return True
+
+        # Check `u16::from_le_bytes(...)` / `u32::from_le_bytes(...)` / `u64::from_le_bytes(...)` etc.
         depth = 0
+        open_idx = -1
         for idx in range(len(lhs) - 1, -1, -1):
             if lhs[idx] == ")":
                 depth += 1
             elif lhs[idx] == "(":
                 depth -= 1
                 if depth == 0:
-                    lhs = lhs[idx + 1 : -1].strip()
+                    open_idx = idx
                     break
+        if open_idx != -1:
+            before_call = lhs[:open_idx].rstrip()
+            from_bytes_m = re.search(
+                r"\b(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)::"
+                r"(?:from_le_bytes|from_be_bytes|from_ne_bytes|from)$",
+                before_call,
+            )
+            if from_bytes_m:
+                src_signed, src_bits = _INT_INFO[from_bytes_m.group(1)]
+                if not src_signed and not dst_signed:
+                    return src_bits <= dst_bits
+                if src_signed and dst_signed:
+                    return src_bits <= dst_bits
+                if not src_signed and dst_signed:
+                    return src_bits < dst_bits
+                return False
+            # `cmp::min`/`cmp::max` on unsigned values whose known argument type widens losslessly
+            if re.search(r"(?:^|::)(?:min|max)$", before_call) and not dst_signed:
+                inner_cmp = lhs[open_idx + 1 : -1]
+                cmp_idents = re.findall(r"\b([a-z_][A-Za-z0-9_]*)\b", inner_cmp)
+                cmp_types = [var_types[cid] for cid in cmp_idents if cid in var_types and var_types[cid] in _INT_INFO]
+                if cmp_types and all(
+                    (not _INT_INFO[t][0]) and (_INT_INFO[t][1] <= dst_bits) for t in cmp_types
+                ):
+                    return True
+            # Known crate function/method return type (e.g. `self.load_current_index() as i64`)
+            fn_call_m = re.search(r"(?:^|[^A-Za-z0-9_])([a-z_][A-Za-z0-9_]*)$", before_call)
+            if fn_call_m:
+                ret_t = var_types.get(f"fn:{fn_call_m.group(1)}")
+                if ret_t in _INT_INFO:
+                    src_signed, src_bits = _INT_INFO[ret_t]
+                    if not src_signed and not dst_signed:
+                        return src_bits <= dst_bits
+                    if src_signed and dst_signed:
+                        return src_bits <= dst_bits
+                    if not src_signed and dst_signed:
+                        return src_bits < dst_bits
+                    return False
+            # Otherwise unwrap parenthesized sub-expression `(expr)`
+            if not before_call or before_call[-1] in " (,=[{!&|+-*/;":
+                lhs = lhs[open_idx + 1 : -1].strip()
+                # Re-check pointer casts inside parens like `(bytes.as_ptr() as usize)`
+                if not dst_signed and dst_bits >= 64 and re.search(
+                    r"\.(?:as_ptr|as_mut_ptr)\s*\(\s*\)$|\b[A-Z0-9_]*ADDRESS\b$",
+                    lhs,
+                ):
+                    return True
+
+    # Try-unwrapped function call e.g. `read_u32(data)? as usize`
+    if lhs.endswith("?)"):
+        pass
+    elif lhs.endswith("?"):
+        inner_q = lhs[:-1].rstrip()
+        if inner_q.endswith(")"):
+            return _is_lossless_cast(inner_q, dst_type, var_types)
+
+    # C-like Enum variant cast: `ExtensionDiscriminator::CpiGuard as u8`, `StakeError::InsufficientDelegation as u32`
+    if not dst_signed and re.search(r"\b[A-Z][A-Za-z0-9_]*::[A-Z][A-Za-z0-9_]*$", lhs):
+        return True
 
     # Non-negative integer literal (e.g. `100 as u64`, `0 as u128`, `10u8 as u64`)
     lit_m = re.search(r"(?<![A-Za-z0-9_.-])(\d[\d_]*)(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)?$", lhs)
@@ -977,6 +1392,13 @@ def _is_lossless_cast(prefix: str, dst_type: str, var_types: Dict[str, str]) -> 
         src_type = "i64"
     elif src_type is None and leaf == "slot":
         src_type = "u64"
+    elif src_type is None and dst_type == "u128" and re.search(
+        r"(?:^|_)(?:amount|amt|supply|lamports|balance|fee|num|denom|numerator|denominator|shares|tokens|liquidity|reserve|total)(?:$|_)",
+        leaf,
+        re.IGNORECASE,
+    ):
+        # Unsigned financial quantities widened to u128 are lossless
+        src_type = "u64"
 
     if src_type is None:
         return False
@@ -988,7 +1410,16 @@ def _is_lossless_cast(prefix: str, dst_type: str, var_types: Dict[str, str]) -> 
         return src_bits <= dst_bits
     if not src_signed and dst_signed:
         return src_bits < dst_bits
-    # Signed -> Unsigned is NEVER lossless (negative values wrap)
+    # Signed -> Unsigned is lossless ONLY if explicitly guarded non-negative immediately before (`if x < 0 { return ... }`)
+    # and destination width >= source width
+    if src_signed and not dst_signed and dst_bits >= src_bits and preceding_body:
+        te = re.escape(leaf)
+        if re.search(
+            rf"\bif\s+{te}\s*<\s*0\b[^\{{\n]*\{{[^}}]*(?:\breturn\b|\bErr\s*\()|"
+            rf"\brequire(?:_gte)?!\s*\([^;\n]*\b{te}\s*(?:>=|,)\s*0\b",
+            preceding_body,
+        ):
+            return True
     return False
 
 
@@ -1006,7 +1437,8 @@ def _check_lossy_casts(ir: ProgramIR) -> List[AuditFinding]:
             for m in CAST_RE.finditer(mline):
                 dst_type = m.group(1)
                 prefix = mline[: m.start()]
-                if _is_lossless_cast(prefix, dst_type, var_types):
+                preceding = "\n".join(lines[max(0, idx - 8) : idx])
+                if _is_lossless_cast(prefix, dst_type, var_types, preceding_body=preceding):
                     continue
                 abs_line = body_start + idx
                 snip = orig_lines[idx].strip() if idx < len(orig_lines) else ""
@@ -1035,6 +1467,22 @@ def _check_lossy_casts(ir: ProgramIR) -> List[AuditFinding]:
     return findings
 
 
+def _only_forwarded_to_context_new(body: str) -> bool:
+    """Return True if every `remaining_accounts` occurrence in `body` is solely forwarded inside `Context::new(...)`."""
+    ctx_spans: List[Tuple[int, int]] = []
+    for cm in re.finditer(r"\bContext::new\s*\(", body):
+        open_p = cm.end() - 1
+        close_p = _find_matching_paren(body, open_p)
+        if close_p != -1:
+            ctx_spans.append((open_p, close_p))
+    if not ctx_spans:
+        return False
+    matches = list(re.finditer(r"\bremaining_accounts\b", body))
+    if not matches:
+        return False
+    return all(any(lo <= m.start() <= hi for lo, hi in ctx_spans) for m in matches)
+
+
 def _check_remaining_accounts(ir: ProgramIR) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
     for fn in ir.instructions:
@@ -1042,6 +1490,8 @@ def _check_remaining_accounts(ir: ProgramIR) -> List[AuditFinding]:
         if not m:
             continue
         if re.search(r"\.owner\b|\.is_signer\b|Account::<|try_deserialize", fn.masked_body):
+            continue
+        if _only_forwarded_to_context_new(fn.masked_body):
             continue
         abs_line = _body_line(fn, m.start())
         findings.append(
@@ -1065,10 +1515,27 @@ def _check_remaining_accounts(ir: ProgramIR) -> List[AuditFinding]:
     return findings
 
 
+def _is_intentionally_deprecated_stub(ir: ProgramIR, fn: FunctionItem) -> bool:
+    """Return True if an instruction is an intentional deprecated/disabled tombstone stub."""
+    if (fn.context_struct or "").lower() in {"deprecated", "disabled", "removed"}:
+        return True
+    if re.search(r"\b[A-Za-z0-9_]*(?:Deprecated|Unsupported|Disabled|Removed)\b", fn.masked_body):
+        return True
+    masked = ir.masked_files.get(fn.file, "")
+    if masked:
+        lines = masked.splitlines()
+        header = "\n".join(lines[max(0, fn.start_line - 5) : max(0, fn.start_line - 1)])
+        if re.search(r"#\[\s*deprecated\b", header):
+            return True
+    return False
+
+
 def _check_vacuous_instructions(ir: ProgramIR) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
     for fn in ir.instructions:
         if "Result" not in fn.return_type:
+            continue
+        if _is_intentionally_deprecated_stub(ir, fn):
             continue
         body = fn.masked_body
         has_ok = bool(re.search(r"\bOk\s*\(", body)) or has_tail_return_expr(body)

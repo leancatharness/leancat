@@ -564,13 +564,18 @@ def _has_unchecked_raw_arith(masked_body: str) -> bool:
         cleaned = re.sub(r"->", "  ", mline)
         cleaned = re.sub(r"\.\.=?", "  ", cleaned)
         cleaned = re.sub(r"#\[[^\]]*\]", "", cleaned)
+        cleaned = re.sub(r"\*\s*(?:mut|const)\b", "  ", cleaned)
+        cleaned = re.sub(r"&\s*(?:mut\s+)?\*+", "  ", cleaned)
         if "checked_" in cleaned or "saturating_" in cleaned:
             continue
         m = ARITH_BINOP_RE.search(cleaned)
         if not m:
             continue
         lhs, op, rhs = m.group(1), m.group(2), m.group(3)
-        if lhs in {"return", "let", "const", "type", "pub", "fn", "use", "mod", "if", "else", "match"}:
+        if lhs in {
+            "return", "let", "const", "type", "pub", "fn", "use", "mod", "if", "else", "match",
+            "as", "mut", "ref", "in", "unsafe", "move", "where", "while", "for",
+        }:
             continue
         if op == "-" and rhs.isdigit() and lhs in {"", "return"}:
             continue
@@ -611,20 +616,29 @@ def _analyze_helper_profile(
     # 1. Per-parameter checks
     for p in params:
         pn = re.escape(p.name)
+        # Include local variables unwrapped directly from this parameter (e.g. `let x = param?;`)
+        p_aliases = [p.name]
+        for am in re.finditer(
+            rf"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*(?:&?\s*(?:mut\s+)?)?{pn}(?:\?|\.(?:unwrap|ok_or_else|ok_or)\s*\([^)]*\)\??)\s*;",
+            body,
+        ):
+            if am.group(1) != p.name:
+                p_aliases.append(am.group(1))
+        p_alt = "|".join(re.escape(a) for a in dict.fromkeys(p_aliases))
 
         # Signer check
         if p.is_signer_type:
             prof.signer_params.add(p.index)
-        elif re.search(rf"\b{pn}\.is_signer(?:\s*\(\s*\))?\b", body):
+        elif re.search(rf"\b(?:{p_alt})\.is_signer(?:\s*\(\s*\))?\b", body):
             prof.signer_params.add(p.index)
 
         # Owner check (for AccountInfo / AccountView / Account::to_account_info — skip TokenAccount.owner handled below)
         if not p.is_token_account:
-            owner_expr_pat = rf"\b{pn}(?:\.to_account_info\s*\(\s*\))?\.owner\b"
+            owner_expr_pat = rf"\b(?:{p_alt})(?:\.to_account_info\s*\(\s*\))?\.owner\b"
             if (
                 re.search(
                     rf"{owner_expr_pat}\s*(?:==|!=)|(?:==|!=)\s*&?\*?\s*{owner_expr_pat}|"
-                    rf"\b{pn}\.is_owned_by\s*\(",
+                    rf"\b(?:{p_alt})\.is_owned_by\s*\(",
                     body,
                 )
                 or any(
@@ -977,6 +991,16 @@ def _extract_call_sites(
         for p in caller_prof.params:
             if p.inner_type:
                 field_types[p.name] = p.inner_type
+        # Infer local deserialized variable types (e.g. `let mut pool = try_from_slice_unchecked::<StakePool>(...)?;`)
+        for lm in re.finditer(
+            r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*(?:&?\s*(?:mut\s+)?)?(?:[A-Za-z0-9_]+::)*([A-Z][A-Za-z0-9_]*))?\s*=\s*"
+            r"(?:[A-Za-z0-9_:]+::<\s*(?:[A-Za-z0-9_]+::)*([A-Z][A-Za-z0-9_]*)\s*>|([A-Z][A-Za-z0-9_]*)::(?:try_from_slice|unpack|deserialize|load|from_bytes))",
+            body,
+        ):
+            vname = lm.group(1)
+            inferred_t = lm.group(2) or lm.group(3) or lm.group(4)
+            if vname and inferred_t and vname not in field_types:
+                field_types[vname] = inferred_t
 
         # 1. Direct & path-qualified calls
         for m in direct_call_re.finditer(body):
@@ -1369,9 +1393,9 @@ def _normalize_seed_token(raw_seed: str, consts: Dict[str, str]) -> Tuple[str, s
             return "literal", f"lit:{consts[cname]}"
         return "const", f"const:{cname}"
 
-    # Pubkey seed: user.key().as_ref(), authority.key.as_ref(), &mint.key().to_bytes()
+    # Pubkey seed: user.key().as_ref(), authority.key.as_ref(), &mint.key().to_bytes(), create_key.as_ref()
     if re.search(r"\.key(?:\s*\(\s*\))?(?:\.(?:as_ref|to_bytes)\s*\(\s*\))?$", s) or re.search(
-        r"\b(?:user|owner|authority|admin|payer|mint|pool|vault|escrow|sender|recipient|creator|maker|taker)\b.*\.as_ref\s*\(\s*\)$",
+        r"\b(?:user|owner|authority|admin|payer|mint|pool|vault|escrow|sender|recipient|creator|maker|taker|[a-z0-9_]*_key|[a-z0-9_]*_pubkey)\b[^,]*\.(?:as_ref|to_bytes)\s*\(\s*\)$",
         s,
     ):
         return "pubkey", "pubkey"
@@ -2254,6 +2278,78 @@ def _normalize_pda_noun(name: str) -> str:
     return n
 
 
+def _pda_signatures_can_collide(sig1: str, sig2: str, d1: str, d2: str) -> Tuple[bool, str]:
+    """Return `(collides, reason)` comparing full positional PDA seed signatures."""
+    if not sig1 or not sig2:
+        return False, ""
+
+    toks1 = sig1.split("|")
+    toks2 = sig2.split("|")
+
+    # Compare fixed-width tokens from index 0 up to the first variable-length `dynamic` token.
+    # Two different static literal/const separators at the same fixed offset prove disjointness.
+    for t1, t2 in zip(toks1, toks2):
+        if t1 == "dynamic" or t2 == "dynamic":
+            break
+        is_static_1 = t1.startswith("lit:") or t1.startswith("const:")
+        is_static_2 = t2.startswith("lit:") or t2.startswith("const:")
+        if is_static_1 and is_static_2 and t1 != t2:
+            return False, ""
+        # Fixed-width type mismatch at an aligned offset before any dynamic token
+        if is_static_1 != is_static_2:
+            # e.g., `lit:multisig|lit:multisig|...` vs `lit:multisig|pubkey|...`
+            return False, ""
+
+    has_dyn = ("dynamic" in toks1) or ("dynamic" in toks2)
+    has_any_static_1 = any(t.startswith("lit:") or t.startswith("const:") for t in toks1)
+    has_any_static_2 = any(t.startswith("lit:") or t.startswith("const:") for t in toks2)
+
+    if sig1 == sig2:
+        if not d1 and not has_any_static_1:
+            return True, "identical seed layout with no static domain separator tag"
+        return True, f"identical seed layout sharing domain prefix `b\"{d1}\"`" if d1 else "identical seed layout sharing static separators"
+
+    if not has_dyn:
+        # All tokens are fixed-width; distinct lengths with static domain tags cannot collide
+        if not has_any_static_1 and not has_any_static_2:
+            shorter, longer = (toks1, toks2) if len(toks1) <= len(toks2) else (toks2, toks1)
+            if longer[: len(shorter)] == shorter:
+                return True, "overlapping untagged seed prefixes without distinct domain discriminators"
+        return False, ""
+
+    # At least one signature contains a variable-length `dynamic` seed and no static mismatch preceded it
+    if not d1 and not d2:
+        shorter, longer = (toks1, toks2) if len(toks1) <= len(toks2) else (toks2, toks1)
+        if longer[: len(shorter)] == shorter:
+            return True, "overlapping untagged dynamic seed prefixes without distinct domain discriminators"
+    if d1 and d1 == d2:
+        # Only collide if the variable-length `dynamic` token appears at or before the first differing index
+        first_diff = min(len(toks1), len(toks2))
+        for idx, (a, b) in enumerate(zip(toks1, toks2)):
+            if a != b:
+                first_diff = idx
+                break
+        dyn_before_diff = any(t == "dynamic" for t in toks1[: first_diff + 1]) or any(
+            t == "dynamic" for t in toks2[: first_diff + 1]
+        )
+        if dyn_before_diff:
+            return True, f"shared domain tag `b\"{d1}\"` with ambiguous variable-length dynamic seeds"
+
+    return False, ""
+
+
+def _extract_monotonic_counter_key(seeds_raw: Sequence[str]) -> Optional[str]:
+    """If the trailing integer seed increments a shared parent counter (`x.y.checked_add(1)` / `+ 1`), return `x.y`."""
+    if not seeds_raw:
+        return None
+    last = " ".join(seeds_raw[-1].split())
+    m = re.search(
+        r"\b([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)\s*(?:\.(?:checked_add|saturating_add)\s*\(\s*1\s*\)|\+\s*1\b)",
+        last,
+    )
+    return m.group(1) if m else None
+
+
 def _check_sol042_cross_file_pda_collision(
     ir: ProgramIR,
     graph: Dict[str, Any],
@@ -2265,7 +2361,18 @@ def _check_sol042_cross_file_pda_collision(
     if len(pdas) < 2:
         return findings
 
+    # Index monotonic counter-indexed Anchor account types (e.g. polymorphic transaction slots)
+    counter_by_type_sig: Dict[Tuple[str, str], Set[str]] = {}
+    for p in pdas:
+        t = p.get("account_type", "")
+        sig = p.get("seed_signature", "")
+        if p.get("source_kind") == "anchor_attr" and t and sig:
+            ck = _extract_monotonic_counter_key(p.get("seeds_raw", []))
+            if ck:
+                counter_by_type_sig.setdefault((t, sig), set()).add(ck)
+
     reported_pairs: Set[Tuple[str, int, str, int]] = set()
+    reported_type_sigs: Set[Tuple[str, str, str]] = set()
     for i in range(len(pdas)):
         p1 = pdas[i]
         for j in range(i + 1, len(pdas)):
@@ -2287,14 +2394,14 @@ def _check_sol042_cross_file_pda_collision(
             if not t1 and not t2:
                 n1 = _normalize_pda_noun(p1.get("account_name", ""))
                 n2 = _normalize_pda_noun(p2.get("account_name", ""))
-                if not n1 or not n2 or n1 == n2:
+                if not n1 or not n2 or n1 == n2 or n1.replace("_", "") == n2.replace("_", ""):
                     continue
                 if n1 in GENERIC_PDA_NAMES or n2 in GENERIC_PDA_NAMES:
                     continue
-            # If only one has account_type, ensure they aren't obviously the same account
+            # If only one has account_type, ensure they aren't obviously the same account (normalize underscores!)
             elif bool(t1) != bool(t2):
-                known_t = (t1 or t2).lower()
-                other_n = _normalize_pda_noun(p2.get("account_name", "") if t1 else p1.get("account_name", ""))
+                known_t = (t1 or t2).lower().replace("_", "")
+                other_n = _normalize_pda_noun(p2.get("account_name", "") if t1 else p1.get("account_name", "")).replace("_", "")
                 if other_n and (other_n == known_t or other_n in known_t or known_t in other_n):
                     continue
 
@@ -2307,32 +2414,30 @@ def _check_sol042_cross_file_pda_collision(
             if d1 and d2 and d1 != d2:
                 continue
 
-            collides = False
-            reason = ""
-            if sig1 and sig1 == sig2:
-                collides = True
-                if not d1:
-                    reason = "identical seed layout with no static domain separator tag"
-                else:
-                    reason = f"identical seed layout sharing domain prefix `b\"{d1}\"`"
-            elif not d1 and not d2 and sig1 and sig2:
-                toks1 = sig1.split("|")
-                toks2 = sig2.split("|")
-                shorter, longer = (toks1, toks2) if len(toks1) <= len(toks2) else (toks2, toks1)
-                if longer[: len(shorter)] == shorter:
-                    collides = True
-                    reason = "overlapping untagged dynamic seed prefixes without distinct domain discriminators"
-            elif d1 and d1 == d2 and ("dynamic" in sig1 or "dynamic" in sig2):
-                collides = True
-                reason = f"shared domain tag `b\"{d1}\"` with ambiguous variable-length dynamic seeds"
-
+            collides, reason = _pda_signatures_can_collide(sig1, sig2, d1, d2)
             if not collides:
+                continue
+
+            # Skip polymorphic Anchor accounts sharing a monotonic parent sequence counter
+            # (e.g. `multisig.transaction_index.checked_add(1)`) — each slot holds one discriminated type.
+            if t1 and t2 and sig1 == sig2:
+                c1 = counter_by_type_sig.get((t1, sig1), set())
+                c2 = counter_by_type_sig.get((t2, sig2), set())
+                if c1 and c2 and (c1 & c2):
+                    continue
+
+            # Deduplicate by canonical account pair + seed signature to avoid O(N^2) noise across files
+            id1 = t1 or _normalize_pda_noun(p1.get("account_name", ""))
+            id2 = t2 or _normalize_pda_noun(p2.get("account_name", ""))
+            pair_sig_key = (min(id1, id2), max(id1, id2), min(sig1, sig2))
+            if pair_sig_key in reported_type_sigs:
                 continue
 
             pair_key = (p1["file"], int(p1["line"]), p2["file"], int(p2["line"]))
             if pair_key in reported_pairs:
                 continue
             reported_pairs.add(pair_key)
+            reported_type_sigs.add(pair_sig_key)
 
             ix1 = _display_fn(p1["file"], p1.get("instruction", "")) if p1.get("instruction") else (p1.get("struct") or p1["file"])
             ix2 = _display_fn(p2["file"], p2.get("instruction", "")) if p2.get("instruction") else (p2.get("struct") or p2["file"])

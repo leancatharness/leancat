@@ -30,6 +30,20 @@ SKIP_DIRS = frozenset({
     "__pycache__",
 })
 
+NON_PROGRAM_DIRS = frozenset({
+    "tests",
+    "test",
+    "benches",
+    "fuzz",
+    "trident-tests",
+    "migrations",
+    "scripts",
+    "cli",
+    "clients",
+    "ts",
+    "js",
+})
+
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()

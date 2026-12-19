@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
 
@@ -88,6 +89,16 @@ class CargoSummary:
     uses_solana_program: bool
     uses_token_2022: bool
     release_line: int = 1
+    package_name: Optional[str] = None
+    crate_dir: str = ""
+    is_workspace_root: bool = False
+    is_virtual_workspace: bool = False
+    has_cdylib: bool = False
+    is_bin_crate: bool = False
+    is_cli_or_client_crate: bool = False
+    is_program_crate: bool = False
+    crate_kind: str = "unknown"  # "program" | "library" | "cli_client" | "workspace_root" | "unknown"
+    inherited_release_profile: bool = False
 
 
 @dataclass
@@ -104,6 +115,9 @@ class ProgramIR:
     cargo_summaries: List[CargoSummary] = field(default_factory=list)
     uses_anchor: bool = False
     lean_ir: Optional[object] = None
+    file_crate_kinds: Dict[str, str] = field(default_factory=dict)
+    program_files: List[str] = field(default_factory=list)
+    library_files: List[str] = field(default_factory=list)
 
     def summary_dict(self) -> Dict[str, object]:
         return {
@@ -192,9 +206,10 @@ def mask_rust_code(source: str) -> str:
                     i += 1
             continue
 
-        # Raw string r#"..."# or br#"..."#
-        if ch == "r" or (ch == "b" and nxt == "r"):
-            j = i + (2 if ch == "b" else 1)
+        # Raw string r#"..."#, br#"..."#, or cr#"..."# (only outside an identifier)
+        prev_is_ident = i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_")
+        if not prev_is_ident and (ch == "r" or (ch in ("b", "c") and nxt == "r")):
+            j = i + (2 if ch in ("b", "c") else 1)
             hashes = 0
             while j < n and source[j] == "#":
                 hashes += 1
@@ -235,7 +250,7 @@ def mask_rust_code(source: str) -> str:
         if ch == "'" and i + 2 < n:
             if source[i + 1] == "\\" and i + 3 < n:
                 end_idx = source.find("'", i + 2)
-                if end_idx != -1 and end_idx - i <= 6 and "\n" not in source[i:end_idx]:
+                if end_idx != -1 and end_idx - i <= 12 and "\n" not in source[i:end_idx]:
                     out.extend([" "] * (end_idx - i + 1))
                     i = end_idx + 1
                     continue
@@ -247,6 +262,173 @@ def mask_rust_code(source: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+_TEST_FN_ATTR_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*(?:test|bench|rstest|test_case|proptest|quickcheck)(?:\(.*\))?$"
+)
+_DECL_ITEM_KEYWORDS = frozenset({
+    "mod",
+    "fn",
+    "struct",
+    "enum",
+    "trait",
+    "impl",
+    "use",
+    "const",
+    "static",
+    "type",
+    "extern",
+    "union",
+    "macro_rules",
+})
+
+
+def _is_test_only_cfg(inner: str) -> bool:
+    """Return True for cfg(test) and cfg(all(..., test, ...)), False for cfg(not(test)) / cfg(any(...)) / cfg_attr."""
+    compact = "".join(inner.split())
+    if compact == "cfg(test)":
+        return True
+    if compact.startswith("cfg(all(") and compact.endswith("))"):
+        all_inner = compact[len("cfg(all(") : -2]
+        args = _split_top_level(all_inner, ",", include_angles=False)
+        return "test" in args
+    return False
+
+
+def _is_test_only_outer_attr(attr_text: str) -> bool:
+    if not (attr_text.startswith("#[") and attr_text.endswith("]")):
+        return False
+    inner = attr_text[2:-1].strip()
+    if _is_test_only_cfg(inner):
+        return True
+    compact = "".join(inner.split())
+    return bool(_TEST_FN_ATTR_RE.match(compact))
+
+
+def _is_test_only_inner_attr(attr_text: str) -> bool:
+    if not (attr_text.startswith("#![") and attr_text.endswith("]")):
+        return False
+    return _is_test_only_cfg(attr_text[3:-1].strip())
+
+
+def _blank_span(chars: List[str], start: int, end: int) -> None:
+    for idx in range(max(0, start), min(len(chars), end)):
+        if chars[idx] != "\n":
+            chars[idx] = " "
+
+
+def strip_rust_test_blocks(masked: str) -> str:
+    """Mask #[cfg(test)], #![cfg(test)], and #[test] items with spaces while preserving newlines/line numbers."""
+    n = len(masked)
+    chars = list(masked)
+    brace_stack: List[int] = []
+    i = 0
+    while i < n:
+        # Inner attribute #![...]
+        if masked[i : i + 3] == "#![":
+            close_b = _find_matching(masked, i + 2, "[", "]")
+            if close_b == -1:
+                i += 3
+                continue
+            if _is_test_only_inner_attr(masked[i : close_b + 1]):
+                if not brace_stack:
+                    _blank_span(chars, 0, n)
+                    return "".join(chars)
+                enclosing_open = brace_stack[-1]
+                enclosing_close = _find_matching(masked, enclosing_open, "{", "}")
+                if enclosing_close != -1:
+                    _blank_span(chars, i, enclosing_close)
+                    i = enclosing_close
+                    continue
+            i = close_b + 1
+            continue
+
+        # Outer attribute #[...]
+        if masked[i : i + 2] == "#[":
+            close_b = _find_matching(masked, i + 1, "[", "]")
+            if close_b == -1:
+                i += 2
+                continue
+            if _is_test_only_outer_attr(masked[i : close_b + 1]):
+                _, group_start = _leading_attributes(masked, i)
+                # Advance past any following contiguous attributes on the same item
+                scan = close_b + 1
+                while scan < n:
+                    while scan < n and masked[scan].isspace():
+                        scan += 1
+                    if masked[scan : scan + 2] == "#[":
+                        nxt_close = _find_matching(masked, scan + 1, "[", "]")
+                        if nxt_close == -1:
+                            break
+                        scan = nxt_close + 1
+                    else:
+                        break
+                kw_m = re.match(
+                    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+)?([A-Za-z_][A-Za-z0-9_]*)\b",
+                    masked[scan:],
+                )
+                kw = kw_m.group(1) if kw_m else ""
+                is_macro_call = bool(
+                    re.match(r"(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*\s*!", masked[scan:])
+                )
+                is_decl_item = kw in _DECL_ITEM_KEYWORDS or is_macro_call
+                p_depth = 0
+                b_depth = 0
+                p = scan
+                item_end = scan
+                while p < n:
+                    ch = masked[p]
+                    if ch == "(":
+                        p_depth += 1
+                    elif ch == ")":
+                        p_depth = max(0, p_depth - 1)
+                    elif ch == "[":
+                        b_depth += 1
+                    elif ch == "]":
+                        b_depth = max(0, b_depth - 1)
+                    elif p_depth == 0 and b_depth == 0:
+                        if ch == "{":
+                            end_brace = _find_matching(masked, p, "{", "}")
+                            if end_brace == -1:
+                                item_end = n
+                                break
+                            if kw == "use":
+                                p = end_brace + 1
+                                continue
+                            item_end = end_brace + 1
+                            if kw in {"const", "static", "let", "type"}:
+                                tail = item_end
+                                while tail < n and masked[tail].isspace():
+                                    tail += 1
+                                if tail < n and masked[tail] == ";":
+                                    item_end = tail + 1
+                            break
+                        if ch == ";":
+                            item_end = p + 1
+                            break
+                        if ch == "," and not is_decl_item:
+                            item_end = p + 1
+                            break
+                        if ch == "}":
+                            # Stop before enclosing block's closing brace
+                            item_end = p
+                            break
+                    p += 1
+                else:
+                    item_end = n
+                _blank_span(chars, group_start, item_end)
+                i = max(item_end, close_b + 1)
+                continue
+            i = close_b + 1
+            continue
+
+        if masked[i] == "{":
+            brace_stack.append(i)
+        elif masked[i] == "}" and brace_stack:
+            brace_stack.pop()
+        i += 1
+    return "".join(chars)
 
 
 def _line_of_offset(text: str, offset: int) -> int:
@@ -364,7 +546,7 @@ def _parse_account_attrs(masked_attrs: List[str], field_obj: AccountField) -> No
 
 
 def _classify_account_type(raw_type: str) -> Tuple[str, Optional[str]]:
-    cleaned = " ".join(raw_type.split())
+    cleaned = " ".join(raw_type.split()).rstrip(",").strip()
     # Unwrap arbitrary nesting of Option<...> and Box<...> (including path-qualified wrappers)
     while True:
         wm = re.match(r"^(?:[A-Za-z0-9_]+::)*(?:Option|Box)\s*<(.+)>$", cleaned)
@@ -373,7 +555,7 @@ def _classify_account_type(raw_type: str) -> Tuple[str, Optional[str]]:
         lt_idx = cleaned.find("<")
         if _find_matching(cleaned, lt_idx, "<", ">") != len(cleaned) - 1:
             break
-        cleaned = wm.group(1).strip()
+        cleaned = wm.group(1).strip().rstrip(",").strip()
     m = re.match(r"(?:[A-Za-z0-9_]+::)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:<(.+)>)?$", cleaned)
     if not m:
         return cleaned, None
@@ -387,7 +569,7 @@ def _classify_account_type(raw_type: str) -> Tuple[str, Optional[str]]:
             if not p.strip().startswith("'")
         ]
         if parts:
-            inner_raw = parts[-1]
+            inner_raw = parts[-1].rstrip(",").strip()
             m_inner = re.match(r"^(?:[A-Za-z0-9_]+::)*([A-Za-z_][A-Za-z0-9_]*)(?:<.*>)?$", inner_raw)
             inner = m_inner.group(1) if m_inner else inner_raw
     return base, inner
@@ -398,6 +580,7 @@ def _parse_accounts_fields(
 ) -> List[AccountField]:
     fields: List[AccountField] = []
     pos = body_start + 1
+    prev_field_end = body_start + 1
     while pos < body_end:
         while pos < body_end and masked[pos].isspace():
             pos += 1
@@ -405,7 +588,6 @@ def _parse_accounts_fields(
             break
         raw_attrs: List[str] = []
         masked_attrs: List[str] = []
-        attr_start = pos
         while pos < body_end and masked[pos : pos + 2] == "#[":
             close_b = _find_matching(masked, pos + 1, "[", "]")
             if close_b == -1 or close_b >= body_end:
@@ -426,6 +608,7 @@ def _parse_accounts_fields(
             if nxt_comma == -1:
                 break
             pos = nxt_comma + 1
+            prev_field_end = pos
             continue
         fname = m.group(1)
         fline = _line_of_offset(source, pos)
@@ -442,13 +625,17 @@ def _parse_accounts_fields(
             elif c == "," and depth == 0:
                 break
             t_end += 1
-        raw_type = " ".join(source[type_start:t_end].split())
+        raw_type = " ".join(masked[type_start:t_end].split())
         wrapper, inner = _classify_account_type(raw_type)
 
-        # Check preceding 4 lines in original source for /// CHECK: comment
-        lines = source.splitlines()
-        check_window_start = max(0, _line_of_offset(source, attr_start) - 5)
-        check_window = "\n".join(lines[check_window_start:fline])
+        # Check this field's full leading trivia (comments + attributes) for /// CHECK:
+        # Exclude any trailing comment on the previous field's comma line.
+        trivia_start = prev_field_end
+        if prev_field_end > body_start + 1:
+            nl_idx = source.find("\n", prev_field_end, pos)
+            if nl_idx != -1:
+                trivia_start = nl_idx + 1
+        check_window = source[trivia_start:pos]
         has_check = bool(re.search(r"///\s*CHECK\s*:", check_window, re.IGNORECASE))
 
         af = AccountField(
@@ -464,24 +651,53 @@ def _parse_accounts_fields(
         _parse_account_attrs(masked_attrs, af)
         fields.append(af)
         pos = t_end + 1
+        prev_field_end = pos
     return fields
 
 
 def _parse_state_fields(source: str, masked: str, body_start: int, body_end: int) -> List[StateField]:
     fields: List[StateField] = []
-    segment = masked[body_start + 1 : body_end]
-    for m in re.finditer(
-        r"(?:pub(?:\s*\([^)]*\))?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,\n}]+)",
-        segment,
-    ):
-        abs_pos = body_start + 1 + m.start()
-        fields.append(
-            StateField(
-                name=m.group(1),
-                raw_type=" ".join(source[body_start + 1 + m.start(2) : body_start + 1 + m.end(2)].split()),
-                line=_line_of_offset(source, abs_pos),
-            )
+    pos = body_start + 1
+    while pos < body_end:
+        while pos < body_end and masked[pos].isspace():
+            pos += 1
+        if pos >= body_end:
+            break
+        while pos < body_end and masked[pos : pos + 2] == "#[":
+            close_b = _find_matching(masked, pos + 1, "[", "]")
+            if close_b == -1 or close_b >= body_end:
+                break
+            pos = close_b + 1
+            while pos < body_end and masked[pos].isspace():
+                pos += 1
+        m = re.match(
+            r"(?:pub(?:\s*\([^)]*\))?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*",
+            masked[pos:body_end],
         )
+        if not m:
+            nxt_comma = masked.find(",", pos, body_end)
+            if nxt_comma == -1:
+                break
+            pos = nxt_comma + 1
+            continue
+        fname = m.group(1)
+        fline = _line_of_offset(source, pos)
+        type_start = pos + m.end()
+        depth = 0
+        t_end = type_start
+        while t_end < body_end:
+            c = masked[t_end]
+            if c in "<([{":
+                depth += 1
+            elif c in ">)]}":
+                depth = max(0, depth - 1)
+            elif c == "," and depth == 0:
+                break
+            t_end += 1
+        raw_type = " ".join(masked[type_start:t_end].split())
+        if raw_type:
+            fields.append(StateField(name=fname, raw_type=raw_type, line=fline))
+        pos = t_end + 1
     return fields
 
 
@@ -501,31 +717,216 @@ def _looks_like_pure_math(params: str, return_type: str, masked_body: str) -> bo
     return has_numeric_param and has_numeric_ret and has_math_ops
 
 
+_CLI_CLIENT_DEPS = frozenset({
+    "solana-client",
+    "solana-rpc-client",
+    "solana-rpc-client-api",
+    "solana-cli-config",
+    "solana-clap-utils",
+    "solana-clap-v3-utils",
+    "anchor-client",
+    "clap",
+    "dialoguer",
+    "indicatif",
+})
+
+_ONCHAIN_PROGRAM_CODE_RE = re.compile(
+    r"#\[\s*(?:[A-Za-z0-9_]+::)*program\s*\]"
+    r"|(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]+::)*(?:program_entrypoint|lazy_program_entrypoint|entrypoint)!\s*\(\s*[A-Za-z_][A-Za-z0-9_]*"
+)
+
+
 def parse_cargo_toml(relpath: str, content: str) -> CargoSummary:
     lines = content.splitlines()
-    in_release = False
+    section = ""
+    has_workspace = False
+    has_package = False
+    package_name: Optional[str] = None
     has_release_section = False
     has_overflow_checks = False
     release_line = 1
+    has_cdylib = False
+    is_bin_crate = False
+    in_crate_type_list = False
+    dep_names: set = set()
+
     for idx, line in enumerate(lines, 1):
         stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
         if stripped.startswith("[") and stripped.endswith("]"):
-            section = stripped[1:-1].strip()
-            in_release = section == "profile.release"
-            if in_release:
+            is_array_table = stripped.startswith("[[") and stripped.endswith("]]")
+            section = stripped[2:-2].strip() if is_array_table else stripped[1:-1].strip()
+            in_crate_type_list = False
+            if section == "workspace" or section.startswith("workspace."):
+                has_workspace = True
+            elif section == "package":
+                has_package = True
+            elif section == "bin" and is_array_table:
+                is_bin_crate = True
+            elif section == "profile.release":
                 has_release_section = True
                 release_line = idx
-        elif in_release and re.match(r"overflow-checks\s*=\s*true\b", stripped):
-            has_overflow_checks = True
+            elif section.startswith("dependencies."):
+                dep_key = section.split(".", 1)[1].strip().strip("\"'")
+                if dep_key:
+                    dep_names.add(dep_key)
+            continue
+
+        if section == "profile.release":
+            if re.match(r"overflow-checks\s*=\s*true\b", stripped):
+                has_overflow_checks = True
+            continue
+
+        if section == "package" and package_name is None:
+            m_name = re.match(r'^name\s*=\s*["\']([^"\']+)["\']', stripped)
+            if m_name:
+                package_name = m_name.group(1)
+            continue
+
+        if section == "lib":
+            if re.match(r"^crate-type\s*=", stripped):
+                if re.search(r'["\']cdylib["\']', stripped):
+                    has_cdylib = True
+                if "[" in stripped and "]" not in stripped:
+                    in_crate_type_list = True
+            elif in_crate_type_list:
+                if re.search(r'["\']cdylib["\']', stripped):
+                    has_cdylib = True
+                if "]" in stripped:
+                    in_crate_type_list = False
+            continue
+
+        is_runtime_dep_section = (
+            section == "dependencies"
+            or (
+                section.endswith(".dependencies")
+                and not section.startswith("dev-dependencies")
+                and not section.endswith(".dev-dependencies")
+                and not section.startswith("build-dependencies")
+                and not section.endswith(".build-dependencies")
+                and not section.startswith("workspace.")
+            )
+        )
+        if is_runtime_dep_section and "=" in stripped:
+            dep_key = stripped.split("=", 1)[0].strip().strip("\"'")
+            if dep_key:
+                dep_names.add(dep_key)
+            m_pkg = re.search(r'\bpackage\s*=\s*["\']([^"\']+)["\']', stripped)
+            if m_pkg:
+                dep_names.add(m_pkg.group(1))
+
+    is_virtual_workspace = has_workspace and not has_package
+    crate_dir = PurePosixPath(relpath).parent.as_posix()
+    if crate_dir == ".":
+        crate_dir = ""
+
+    uses_anchor = "anchor-lang" in dep_names or "anchor_lang" in dep_names
+    uses_solana_program = bool(
+        dep_names
+        & {
+            "solana-program",
+            "solana_program",
+            "solana-program-entrypoint",
+            "solana_program_entrypoint",
+        }
+    )
+    uses_token_2022 = any(
+        d.startswith(("spl-token-2022", "spl_token_2022", "pinocchio-token-2022", "token-2022"))
+        or "token_2022" in d
+        for d in dep_names
+    )
+    is_cli_or_client = bool(dep_names & _CLI_CLIENT_DEPS) or (
+        is_bin_crate and not has_cdylib and not uses_anchor
+    )
+
+    if is_virtual_workspace:
+        crate_kind = "workspace_root"
+        is_program_crate = False
+    elif is_cli_or_client and not has_cdylib and not uses_anchor:
+        crate_kind = "cli_client"
+        is_program_crate = False
+    elif has_cdylib or uses_anchor or bool(
+        dep_names & {"solana-program-entrypoint", "solana_program_entrypoint"}
+    ):
+        crate_kind = "program"
+        is_program_crate = True
+    else:
+        crate_kind = "library"
+        is_program_crate = False
+
     return CargoSummary(
         file=relpath,
         has_release_overflow_checks=has_overflow_checks,
         has_release_section=has_release_section,
-        uses_anchor="anchor-lang" in content or "anchor_lang" in content,
-        uses_solana_program="solana-program" in content or "solana_program" in content,
-        uses_token_2022="spl-token-2022" in content or "token_2022" in content,
+        uses_anchor=uses_anchor,
+        uses_solana_program=uses_solana_program,
+        uses_token_2022=uses_token_2022,
         release_line=release_line,
+        package_name=package_name,
+        crate_dir=crate_dir,
+        is_workspace_root=has_workspace,
+        is_virtual_workspace=is_virtual_workspace,
+        has_cdylib=has_cdylib,
+        is_bin_crate=is_bin_crate,
+        is_cli_or_client_crate=is_cli_or_client,
+        is_program_crate=is_program_crate,
+        crate_kind=crate_kind,
     )
+
+
+def _match_enclosing_crate(
+    relpath: str, summaries: List[CargoSummary]
+) -> Optional[CargoSummary]:
+    """Return the most-specific non-virtual CargoSummary owning relpath."""
+    best: Optional[CargoSummary] = None
+    best_len = -1
+    for summary in summaries:
+        if summary.is_virtual_workspace:
+            continue
+        cdir = summary.crate_dir
+        if cdir == "":
+            if best_len < 0:
+                best = summary
+                best_len = 0
+        elif relpath == cdir or relpath.startswith(cdir + "/"):
+            if len(cdir) > best_len:
+                best = summary
+                best_len = len(cdir)
+    return best
+
+
+def _propagate_workspace_profiles(
+    summaries: List[CargoSummary],
+    ancestor_workspace: Optional[CargoSummary] = None,
+) -> None:
+    """Propagate [profile.release] from workspace root Cargo.toml to member crate manifests."""
+    ws_roots = [s for s in summaries if s.is_workspace_root]
+    for summary in summaries:
+        if summary.is_virtual_workspace:
+            continue
+        if summary.has_release_overflow_checks:
+            continue
+        best_ws: Optional[CargoSummary] = None
+        best_len = -1
+        for ws in ws_roots:
+            if ws.file == summary.file:
+                continue
+            wdir = ws.crate_dir
+            if wdir == "" or summary.crate_dir == wdir or summary.crate_dir.startswith(wdir + "/"):
+                if len(wdir) > best_len:
+                    best_ws = ws
+                    best_len = len(wdir)
+        source_ws = best_ws or ancestor_workspace
+        if source_ws is None:
+            continue
+        if source_ws.has_release_overflow_checks:
+            summary.has_release_overflow_checks = True
+            summary.has_release_section = True
+            summary.inherited_release_profile = True
+        elif source_ws.has_release_section and not summary.has_release_section:
+            summary.has_release_section = True
+            summary.inherited_release_profile = True
 
 
 def parse_program_ir(
@@ -541,18 +942,33 @@ def parse_program_ir(
         if summary.uses_anchor:
             ir.uses_anchor = True
 
+    ancestor_text = getattr(cargo_manifests, "ancestor_workspace_manifest", None)
+    ancestor_summary = (
+        parse_cargo_toml("__workspace__/Cargo.toml", ancestor_text)
+        if isinstance(ancestor_text, str) and ancestor_text
+        else None
+    )
+    _propagate_workspace_profiles(ir.cargo_summaries, ancestor_summary)
+
     for relpath, source in sorted(rust_files.items()):
-        masked = mask_rust_code(source)
+        masked = strip_rust_test_blocks(mask_rust_code(source))
         ir.files[relpath] = source
         ir.masked_files[relpath] = masked
-        if "anchor_lang" in source or "#[program]" in masked or "#[derive(Accounts)]" in masked:
+        if (
+            "anchor_lang" in masked
+            or re.search(r"#\[\s*(?:[A-Za-z0-9_]+::)*program\s*\]", masked)
+            or re.search(r"#\[\s*derive\s*\([^)]*\bAccounts\b", masked)
+        ):
             ir.uses_anchor = True
 
-        # Find #[program] module ranges
+        # Find #[program] module ranges (including `pub mod` and `pub(crate) mod`)
         program_ranges: List[Tuple[int, int]] = []
-        for m in re.finditer(r"\bmod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", masked):
+        for m in re.finditer(
+            r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
+            masked,
+        ):
             attrs, _ = _leading_attributes(masked, m.start())
-            if any(re.search(r"#\[\s*program\s*\]", a) for a in attrs):
+            if any(re.search(r"#\[\s*(?:[A-Za-z0-9_]+::)*program\s*\]", a) for a in attrs):
                 open_idx = masked.find("{", m.start())
                 close_idx = _find_matching(masked, open_idx, "{", "}")
                 if close_idx != -1:
@@ -581,7 +997,10 @@ def parse_program_ir(
                     end_line=end_line,
                     fields=fields,
                 )
-            elif any(re.match(r"^#\[\s*account(?:\s*\(.*\))?\s*\]$", a.strip(), re.DOTALL) for a in attrs):
+            elif any(
+                re.match(r"^#\[\s*(?:[A-Za-z0-9_]+::)*account(?:\s*\(.*\))?\s*\]$", a.strip(), re.DOTALL)
+                for a in attrs
+            ):
                 fields = _parse_state_fields(source, masked, open_idx, close_idx)
                 ir.state_structs[sname] = StateStruct(
                     name=sname,
@@ -594,7 +1013,7 @@ def parse_program_ir(
 
         # Parse #[error_code] enums
         for m in re.finditer(
-            r"\b(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{",
+            r"\b(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
             masked,
         ):
             ename = m.group(1)
@@ -615,25 +1034,49 @@ def parse_program_ir(
                     )
                 )
 
-        # Parse functions (instructions + helpers)
+        # Parse functions (instructions + helpers), supporting nested generics and qualifiers
         for m in re.finditer(
-            r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(",
+            r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b",
             masked,
         ):
             fname = m.group(1)
-            paren_open = m.end() - 1
+            cursor = m.end()
+            while cursor < len(masked) and masked[cursor].isspace():
+                cursor += 1
+            if cursor < len(masked) and masked[cursor] == "<":
+                gt_idx = _find_matching(masked, cursor, "<", ">")
+                if gt_idx == -1:
+                    continue
+                cursor = gt_idx + 1
+                while cursor < len(masked) and masked[cursor].isspace():
+                    cursor += 1
+            if cursor >= len(masked) or masked[cursor] != "(":
+                continue
+            paren_open = cursor
             paren_close = _find_matching(masked, paren_open, "(", ")")
             if paren_close == -1:
                 continue
-            # Scan to body '{' (skip trait method declarations ending in ';')
+            # Scan to body '{' (skip trait method declarations ending in ';', respecting ()/[])
             scan = paren_close + 1
             brace_open = -1
+            p_depth = 0
+            b_depth = 0
             while scan < len(masked):
-                if masked[scan] == "{":
-                    brace_open = scan
-                    break
-                if masked[scan] == ";":
-                    break
+                c = masked[scan]
+                if c == "(":
+                    p_depth += 1
+                elif c == ")":
+                    p_depth = max(0, p_depth - 1)
+                elif c == "[":
+                    b_depth += 1
+                elif c == "]":
+                    b_depth = max(0, b_depth - 1)
+                elif p_depth == 0 and b_depth == 0:
+                    if c == "{":
+                        brace_open = scan
+                        break
+                    if c == ";":
+                        break
                 scan += 1
             if brace_open == -1:
                 continue
@@ -679,5 +1122,34 @@ def parse_program_ir(
             ir.functions.append(fn_item)
             if is_instruction:
                 ir.instructions.append(fn_item)
+
+    # Classify crates and files (on-chain program vs library vs CLI/client)
+    if ir.cargo_summaries:
+        crate_has_program_code: Dict[str, bool] = {}
+        file_to_crate: Dict[str, Optional[CargoSummary]] = {}
+        for relpath, masked in ir.masked_files.items():
+            crate = _match_enclosing_crate(relpath, ir.cargo_summaries)
+            file_to_crate[relpath] = crate
+            if crate is not None and _ONCHAIN_PROGRAM_CODE_RE.search(masked):
+                crate_has_program_code[crate.file] = True
+
+        for summary in ir.cargo_summaries:
+            if summary.is_virtual_workspace:
+                continue
+            if not summary.is_cli_or_client_crate and crate_has_program_code.get(summary.file):
+                summary.is_program_crate = True
+                summary.crate_kind = "program"
+
+        for relpath in sorted(ir.files):
+            crate = file_to_crate.get(relpath)
+            kind = crate.crate_kind if crate is not None else "unknown"
+            ir.file_crate_kinds[relpath] = kind
+            if kind == "program":
+                ir.program_files.append(relpath)
+            elif kind == "library":
+                ir.library_files.append(relpath)
+    else:
+        for relpath in sorted(ir.files):
+            ir.file_crate_kinds[relpath] = "unknown"
 
     return ir

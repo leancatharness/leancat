@@ -1,18 +1,21 @@
 """Safe ingestion of local files, folders, and GitHub repositories for Solana Rust audits."""
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
 from leancat.common import (
     MAX_AUDIT_FILE_BYTES,
     MAX_AUDIT_TOTAL_BYTES,
+    NON_PROGRAM_DIRS,
     SKIP_DIRS,
     digest,
     read_regular_file_nosymlink,
@@ -58,6 +61,13 @@ SPEC_CANDIDATES = (
 )
 
 
+class _CargoManifestMap(dict):
+    """Dict of discovered Cargo.toml files that also carries optional ancestor workspace manifest metadata."""
+
+    ancestor_workspace_manifest: Optional[str] = None
+    ancestor_workspace_path: Optional[str] = None
+
+
 @dataclass
 class AuditWorkspace:
     """Immutable snapshot of ingested Solana Rust and/or Lean 4 sources, manifests, and specs."""
@@ -69,10 +79,11 @@ class AuditWorkspace:
     commit_sha: Optional[str] = None
     rust_files: Dict[str, str] = field(default_factory=dict)
     lean_files: Dict[str, str] = field(default_factory=dict)
-    cargo_manifests: Dict[str, str] = field(default_factory=dict)
+    cargo_manifests: Dict[str, str] = field(default_factory=_CargoManifestMap)
     lake_manifests: Dict[str, str] = field(default_factory=dict)
     lean_toolchain: Optional[str] = None
     anchor_toml: Optional[str] = None
+    workspace_cargo_toml: Optional[str] = None
     spec_files: Dict[str, str] = field(default_factory=dict)
     file_hashes: Dict[str, str] = field(default_factory=dict)
     skipped_files: List[str] = field(default_factory=list)
@@ -276,6 +287,7 @@ def _iter_safe_relpaths(
     *,
     max_depth: int = MAX_WALK_DEPTH,
     max_files: int = MAX_WALK_FILES,
+    skip_dirs: FrozenSet[str] = SKIP_DIRS,
 ) -> Iterable[str]:
     """Walk a directory without following symlinks, skipping VCS/build artifacts with bounded depth/files."""
     root = root.resolve(strict=True)
@@ -289,7 +301,7 @@ def _iter_safe_relpaths(
             dirs[:] = sorted(
                 d
                 for d in dirs
-                if d not in SKIP_DIRS
+                if d not in skip_dirs
                 and not d.startswith(".")
                 and not (Path(current) / d).is_symlink()
             )
@@ -307,12 +319,209 @@ def _iter_safe_relpaths(
 
 
 def _is_test_only_rust_path(relpath: str) -> bool:
-    parts = PurePosixPath(relpath).parts
-    if any(p in {"tests", "benches", "fuzz", "trident-tests", "migrations"} for p in parts):
+    posix = PurePosixPath(relpath)
+    parts = posix.parts
+    parent_parts = parts[:-1]
+    if any(p in NON_PROGRAM_DIRS for p in parent_parts):
         return True
-    if parts and parts[-1] == "build.rs":
+    fname = posix.name
+    if fname == "build.rs":
         return True
+    if posix.suffix == ".rs":
+        if (
+            fname in {"test.rs", "tests.rs"}
+            or fname.startswith("test_")
+            or fname.endswith("_test.rs")
+            or fname.endswith("_tests.rs")
+        ):
+            return True
     return False
+
+
+_OFFCHAIN_CLIENT_DEPS = frozenset({
+    "solana-client",
+    "solana-rpc-client",
+    "solana-rpc-client-api",
+    "solana-cli-config",
+    "solana-clap-utils",
+    "solana-clap-v3-utils",
+    "anchor-client",
+    "clap",
+})
+
+
+def _is_offchain_client_cargo(toml_text: str) -> bool:
+    """Return True if a Cargo.toml describes an off-chain RPC client / CLI crate rather than an on-chain program."""
+    section = ""
+    has_cdylib = False
+    has_anchor_lang = False
+    has_offchain_dep = False
+    in_crate_type_list = False
+    for raw_line in toml_text.splitlines():
+        stripped = raw_line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped.strip("[]").strip()
+            in_crate_type_list = False
+            continue
+        if section == "lib":
+            if stripped.startswith("crate-type"):
+                if "cdylib" in stripped:
+                    has_cdylib = True
+                if "[" in stripped and "]" not in stripped:
+                    in_crate_type_list = True
+            elif in_crate_type_list:
+                if "cdylib" in stripped:
+                    has_cdylib = True
+                if "]" in stripped:
+                    in_crate_type_list = False
+            continue
+        is_runtime_dep_section = (
+            section == "dependencies"
+            or (
+                section.endswith(".dependencies")
+                and not section.startswith("dev-dependencies")
+                and not section.endswith(".dev-dependencies")
+                and not section.startswith("build-dependencies")
+                and not section.endswith(".build-dependencies")
+                and not section.startswith("workspace.")
+            )
+        )
+        if section.startswith("dependencies."):
+            dep_key = section.split(".", 1)[1].strip().strip("\"'")
+            if dep_key in {"anchor-lang", "anchor_lang"}:
+                has_anchor_lang = True
+            if dep_key in _OFFCHAIN_CLIENT_DEPS:
+                has_offchain_dep = True
+        elif is_runtime_dep_section and "=" in stripped:
+            dep_key = stripped.split("=", 1)[0].strip().strip("\"'")
+            if dep_key in {"anchor-lang", "anchor_lang"}:
+                has_anchor_lang = True
+            if dep_key in _OFFCHAIN_CLIENT_DEPS:
+                has_offchain_dep = True
+    return has_offchain_dep and not has_cdylib and not has_anchor_lang
+
+
+def _parse_workspace_members(toml_text: str) -> Tuple[bool, List[str], List[str]]:
+    """Extract (is_workspace, members, exclude) from a Cargo.toml using pure stdlib."""
+    section = ""
+    is_workspace = False
+    members: List[str] = []
+    exclude: List[str] = []
+    collecting: Optional[str] = None
+    buf: List[str] = []
+
+    def _flush(target: str, raw: str) -> None:
+        items = re.findall(r"""["']([^"']+)["']""", raw)
+        if target == "members":
+            members.extend(items)
+        else:
+            exclude.extend(items)
+
+    for raw_line in toml_text.splitlines():
+        stripped = raw_line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if collecting and buf:
+                _flush(collecting, " ".join(buf))
+                collecting = None
+                buf = []
+            section = stripped.strip("[]").strip()
+            if section == "workspace" or section.startswith("workspace."):
+                is_workspace = True
+            continue
+        if section != "workspace":
+            continue
+        if collecting is not None:
+            buf.append(stripped)
+            if "]" in stripped:
+                _flush(collecting, " ".join(buf))
+                collecting = None
+                buf = []
+            continue
+        for key in ("members", "exclude"):
+            if re.match(rf"^{key}\s*=", stripped):
+                rhs = stripped.split("=", 1)[1].strip()
+                if "]" in rhs:
+                    _flush(key, rhs)
+                else:
+                    collecting = key
+                    buf = [rhs]
+                break
+    if collecting and buf:
+        _flush(collecting, " ".join(buf))
+    return is_workspace, members, exclude
+
+
+def _read_regular_file_direct(path: Path, max_bytes: int = MAX_AUDIT_FILE_BYTES) -> Optional[str]:
+    """Read a regular local file without following symlinks on the target file."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            raw = handle.read(max_bytes + 1)
+    except OSError:
+        return None
+    if not raw or len(raw) > max_bytes or b"\0" in raw:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _find_ancestor_workspace_cargo(
+    root: Path,
+    *,
+    boundary: Optional[Path] = None,
+    max_levels: int = 4,
+) -> Optional[Tuple[Path, str]]:
+    """Find an enclosing Cargo workspace root Cargo.toml when scanning a member sub-crate."""
+    resolved_root = root.resolve(strict=True)
+    resolved_boundary = boundary.resolve() if boundary is not None else None
+    home_dir = Path.home().resolve()
+    tmp_dir = Path(tempfile.gettempdir()).resolve()
+    cursor = resolved_root
+    for _ in range(max_levels):
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        if resolved_boundary is not None and not parent.is_relative_to(resolved_boundary):
+            break
+        if parent in {home_dir, tmp_dir, Path("/")}:
+            break
+        if parent.is_symlink():
+            break
+        candidate = parent / "Cargo.toml"
+        if candidate.is_file() and not candidate.is_symlink():
+            text = _read_regular_file_direct(candidate)
+            if text is not None:
+                is_ws, members, exclude = _parse_workspace_members(text)
+                if is_ws:
+                    rel_member = resolved_root.relative_to(parent).as_posix()
+                    excluded = any(
+                        fnmatch.fnmatch(rel_member, pat.strip("/")) for pat in exclude
+                    )
+                    if not excluded and (
+                        not members
+                        or any(
+                            fnmatch.fnmatch(rel_member, pat.strip("/")) for pat in members
+                        )
+                    ):
+                        return candidate, text
+        # Do not cross above an enclosing git repository root
+        if (parent / ".git").exists():
+            break
+        cursor = parent
+    return None
 
 
 def discover_solana_workspace(
@@ -375,6 +584,24 @@ def discover_solana_workspace(
         ws.file_hashes[rel] = digest(raw)
         return text
 
+    def _attach_ancestor_workspace_manifest() -> None:
+        if not ws.cargo_manifests:
+            return
+        # If the workspace root already contains a [workspace] Cargo.toml, no ancestor lookup needed.
+        root_cargo = ws.cargo_manifests.get("Cargo.toml")
+        if root_cargo is not None:
+            is_ws, _, _ = _parse_workspace_members(root_cargo)
+            if is_ws:
+                return
+        boundary = (temp_dir / "repo") if (temp_dir is not None and (temp_dir / "repo").is_dir()) else None
+        found = _find_ancestor_workspace_cargo(resolved, boundary=boundary)
+        if found is not None:
+            anc_path, anc_text = found
+            ws.workspace_cargo_toml = anc_text
+            if isinstance(ws.cargo_manifests, _CargoManifestMap):
+                ws.cargo_manifests.ancestor_workspace_manifest = anc_text
+                ws.cargo_manifests.ancestor_workspace_path = str(anc_path)
+
     if source_paths:
         for rel in source_paths:
             suffix = PurePosixPath(rel).suffix
@@ -404,12 +631,14 @@ def discover_solana_workspace(
                         ws.lean_toolchain = text.strip()
                     else:
                         ws.lake_manifests[manifest] = text
+        _attach_ancestor_workspace_manifest()
         finalize_skips()
         if not ws.rust_files and not ws.lean_files:
             raise ValueError("no readable Rust (.rs) or Lean 4 (.lean) source files were loaded")
         return ws
 
-    for rel in _iter_safe_relpaths(resolved):
+    walk_skip_dirs = SKIP_DIRS if include_tests else (SKIP_DIRS | NON_PROGRAM_DIRS)
+    for rel in _iter_safe_relpaths(resolved, skip_dirs=walk_skip_dirs):
         posix = PurePosixPath(rel)
         fname = posix.name
         if fname == "Anchor.toml" and len(posix.parts) <= 2:
@@ -449,6 +678,35 @@ def discover_solana_workspace(
             text = load_one(rel)
             if text is not None:
                 ws.spec_files[rel] = text
+
+    # In multi-crate workspaces, exclude off-chain RPC client / CLI crates (e.g. sdk/rs)
+    # when on-chain Rust crates are also present in the workspace.
+    if not include_tests and len(ws.cargo_manifests) > 1:
+        offchain_dirs: List[str] = []
+        for cpath, ctext in list(ws.cargo_manifests.items()):
+            cdir = PurePosixPath(cpath).parent.as_posix()
+            if cdir == ".":
+                continue
+            if _is_offchain_client_cargo(ctext):
+                offchain_dirs.append(cdir)
+        if offchain_dirs:
+            offchain_prefixes = tuple(f"{d}/" for d in offchain_dirs)
+            remaining_rust = [
+                r for r in ws.rust_files if not r.startswith(offchain_prefixes)
+            ]
+            if remaining_rust:
+                for r in list(ws.rust_files):
+                    if r.startswith(offchain_prefixes):
+                        del ws.rust_files[r]
+                        ws.file_hashes.pop(r, None)
+                        record_skip(f"{r} (off-chain client crate skipped)")
+                for cpath in list(ws.cargo_manifests):
+                    if cpath.startswith(offchain_prefixes):
+                        del ws.cargo_manifests[cpath]
+                        ws.file_hashes.pop(cpath, None)
+                        record_skip(f"{cpath} (off-chain client manifest skipped)")
+
+    _attach_ancestor_workspace_manifest()
 
     for rel in spec_paths:
         if PurePosixPath(rel).suffix not in {".md", ".txt"}:

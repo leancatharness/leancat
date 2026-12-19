@@ -176,6 +176,7 @@ Real-world Solana programs split state, instructions, and shared access/CPI help
 
 - **Cross-File Call Edges & Helper Guard Propagation**: Resolves `mod` / `use` imports across files and propagates verified signer, owner, authority, and pause checks from helpers (e.g., `utils/access.rs::assert_vault_authority`) back to their calling instruction handlers, suppressing false-positive `SOL-001`/`SOL-003`/`SOL-026`/`SOL-027` alarms on modular safe protocols.
 - **Cross-File Detectors (`SOL-042`–`SOL-045`)**: Flags cross-file PDA seed collisions (`SOL-042`), shared-state write/authority/pause guard asymmetry (`SOL-043`), unvalidated CPI target propagation through cross-file helpers (`SOL-044`), and cross-file account closure/revival hazards (`SOL-045`).
+- **Real-World Multi-Crate Hardening**: Excludes `#[cfg(test)]` / `#[test]` blocks (preserving exact production line numbers), skips `tests/`/`benches/`/`cli/`/`clients/` harnesses during workspace walks (while honoring explicit file targets), inherits workspace root `Cargo.toml` `[profile.release]` settings across member crates, and distinguishes on-chain program crates from pure library/SDK crates.
 - **Dossier & CI Integration**: Automatically rendered in terminal summaries, `REPORT.md`, `report.html`, SARIF 2.1.0 (`cross-file` tag), and `leancat ci` PR comments.
 
 ```sh

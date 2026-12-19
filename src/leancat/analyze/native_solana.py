@@ -283,11 +283,12 @@ def _detect_framework(
     # Distinguish pure Pinocchio from native solana-program:
     # A Pinocchio crate often writes `use pinocchio::entrypoint; entrypoint!(process_instruction);`
     # and/or `accounts: &[AccountInfo]` (pinocchio::account_info::AccountInfo).
+    # Pure Anchor crates passing `remaining_accounts: &[AccountInfo]` to helper fns are NOT native_solana.
     uses_native_solana = bool(
         has_solana_ep
         or has_next_account_info
-        or (has_use_solana_program and (has_generic_ep or has_non_anchor_account_info_slice))
-        or (not uses_pinocchio and (has_generic_ep or has_non_anchor_account_info_slice))
+        or (has_use_solana_program and (has_generic_ep or (has_non_anchor_account_info_slice and not uses_anchor)))
+        or (not uses_pinocchio and (has_generic_ep or (has_non_anchor_account_info_slice and not uses_anchor)))
         or (
             not uses_anchor
             and not uses_pinocchio
@@ -523,6 +524,38 @@ def _has_aliasing_guard(acc_a: str, acc_b: str, aliases: Dict[str, List[str]], b
 # ---------------------------------------------------------------------------
 
 
+def _is_pda_or_delegated_authority(acc_name: str, aliases: Dict[str, List[str]], body: str) -> bool:
+    """Return True if `acc_name` is validated as a PDA, delegated to SPL Token CPI as signer, or purely an output recipient."""
+    alt = _names_alt(acc_name, aliases)
+    # 1. Validated as a PDA authority (PDAs cannot sign transactions; verified by derived key equality)
+    if re.search(
+        rf"\b(?:check_authority_\w*|check_program_derived_authority|check_stake_deposit_authority)\s*\([^)]*\b(?:{alt})\b",
+        body,
+        re.DOTALL,
+    ):
+        return True
+    if re.search(r"\b(?:find_\w*program_address|create_program_address)\s*\(", body) and re.search(
+        rf"\b(?:{alt})\.key(?:\s*\(\s*\))?\s*(?:==|!=)|(?:==|!=)\s*\*?&?\s*(?:{alt})\.key(?:\s*\(\s*\))?\b",
+        body,
+    ):
+        return True
+    # 2. Passed directly as the signing authority into an SPL Token CPI (Token Program enforces `is_signer`)
+    if re.search(
+        rf"\b(?:token_burn|token_transfer|token_mint_to|spl_token(?:_2022)?::instruction::(?:burn|transfer|transfer_checked|approve|close_account))\s*\([^;]*\b(?:{alt})\b",
+        body,
+        re.DOTALL,
+    ):
+        return True
+    # 3. Output-only recipient authority (e.g. `Authorized::auto(user_stake_authority_info.key)` or `stake_authorize` target)
+    if re.search(
+        rf"\b(?:Authorized::auto|stake_authorize|Authorized\s*\{{)[^;]*\b(?:{alt})\.key\b",
+        body,
+        re.DOTALL,
+    ) and not re.search(rf"\b(?:{alt})\.(?:data|try_borrow|lamports)\b", body):
+        return True
+    return False
+
+
 def _check_native_missing_signer(
     ir: ProgramIR,
     fn: FunctionItem,
@@ -547,6 +580,8 @@ def _check_native_missing_signer(
         if has_pda_signing and "authority" in parts and any(p in PDA_AUTHORITY_PREFIXES for p in parts):
             continue
         if _has_signer_check(acc.name, aliases, fn.masked_body):
+            continue
+        if _is_pda_or_delegated_authority(acc.name, aliases, fn.masked_body):
             continue
 
         findings.append(
@@ -609,12 +644,26 @@ def _check_native_missing_owner(
             continue
 
         alt = _names_alt(acc.name, aliases)
-        # Skip accounts created in this same handler via `create_account` / `CreateAccount`
+        # Skip accounts created in this same handler via `create_account` / `create_*_account` / `CreateAccount`
         if re.search(
-            rf"(?:create_account|CreateAccount)[^;]*\b(?:{alt})\b",
+            rf"(?:create_(?:[a-z0-9_]+_)?account|CreateAccount)[^;]*\b(?:{alt})\b",
             body,
             re.DOTALL,
         ):
+            continue
+        # Skip external accounts (SPL Mint / Stake Program) whose pubkey is explicitly pinned to trusted state
+        # via a validation helper (`check_mint`, `check_reserve_stake`, `check_validator_list`, `check_manager_fee_info`)
+        if re.search(
+            rf"\bcheck_(?:mint|reserve_stake|validator_list|manager_fee_info)\s*\([^)]*\b(?:{alt})\b",
+            body,
+        ):
+            continue
+        # Skip external Solana Stake Program accounts read via StakeStateV2 when validated by Stake Program CPI / PDA
+        if re.search(
+            rf"try_from_slice_unchecked\s*::\s*<[^>]*StakeState(?:V2)?\s*>\s*\([^)]*\b(?:{alt})\b",
+            body,
+            re.DOTALL,
+        ) and re.search(r"\b(?:check_stake_program|stake_split|stake_delegate|stake_merge|stake_withdraw|find_stake_program_address)\b", body):
             continue
 
         # Detect data borrow / mutation or deserialization on this account
@@ -697,7 +746,7 @@ def _check_native_missing_writable(
     for acc in accounts:
         alt = _names_alt(acc.name, aliases)
         m = re.search(
-            rf"\b(?:{alt})\.(?:"
+            rf"\b(?:{alt})\.("
             r"try_borrow_mut_data|try_borrow_mut_lamports|"
             r"borrow_mut_data_unchecked|borrow_mut_lamports_unchecked|"
             r"try_borrow_mut|borrow_mut_unchecked|"
@@ -707,7 +756,14 @@ def _check_native_missing_writable(
         )
         if not m:
             continue
+        borrow_method = m.group(1)
+        is_unchecked_borrow = "unchecked" in borrow_method
         if _has_writable_check(acc.name, aliases, body[: m.start()]):
+            continue
+        # For safe RefCell borrows on owner-verified accounts, the Solana runtime enforces
+        # `ReadonlyDataModified` / `ReadonlyLamportChange` atomically; only flag unchecked borrows
+        # or accounts that also lack ownership verification.
+        if not is_unchecked_borrow and _has_owner_check(acc.name, aliases, body):
             continue
 
         borrow_line = _body_line(fn, m.start())
@@ -774,11 +830,23 @@ def _struct_unpack_has_guard(ir: ProgramIR, qualifier: str) -> bool:
     return False
 
 
+def _crate_method_checks_discriminator(ir: ProgramIR, method_name: str) -> bool:
+    """Return True if a method like `is_valid` / `is_uninitialized` in the crate checks `account_type`/discriminator."""
+    for fn in ir.functions:
+        if fn.name == method_name and re.search(
+            r"\b(?:account_type|discriminator|ACCOUNT_DISC|AccountType|Uninitialized|is_initialized)\b",
+            fn.masked_body,
+        ):
+            return True
+    return False
+
+
 def _has_discriminator_guard(
     body: str,
     account_data_vars: Sequence[str],
     account_names: Sequence[str],
     state_var: Optional[str],
+    ir: Optional[ProgramIR] = None,
 ) -> bool:
     """Return True if the handler checks a discriminator, magic/tag bytes, or `is_initialized`."""
     if _has_is_initialized_guard(body):
@@ -788,12 +856,25 @@ def _has_discriminator_guard(
     if re.search(r"\b(?:ACCOUNT_DISC|DISC_LEN|ACCOUNT_TAG|ACCOUNT_TYPE|MAGIC_BYTES)\b", body):
         return True
 
-    # Check tag/type/disc/magic field access on deserialized state variable
+    # Check tag/type/disc/magic field access or validated state methods (`is_valid()`/`is_uninitialized()`) on deserialized state
     if state_var:
+        sv = re.escape(state_var)
         if re.search(
-            rf"\b{re.escape(state_var)}\.(?:tag|account_type|account_tag|kind|magic|version|disc|discriminator)\b",
+            rf"\b{sv}\.(?:tag|account_type|account_tag|kind|magic|version|disc|discriminator)\b",
             body,
         ):
+            return True
+        for meth_m in re.finditer(
+            rf"\b{sv}(?:\.[A-Za-z_][A-Za-z0-9_]*)?\.(is_valid|is_uninitialized|is_initialized|check_account_type)\s*\(\s*\)",
+            body,
+        ):
+            mname = meth_m.group(1)
+            if mname in {"is_uninitialized", "is_initialized", "check_account_type"} or (
+                ir is not None and _crate_method_checks_discriminator(ir, mname)
+            ):
+                return True
+        # Explicit Rust enum variant match on deserialized tagged enum (e.g. `match stake_state { StakeStateV2::Initialized(..) => ... }`)
+        if re.search(rf"\bmatch\s+{sv}\b|\bif\s+let\s+[A-Za-z0-9_:]+::(?:Initialized|Stake|Uninitialized)\b[^=\n]*=\s*{sv}\b", body):
             return True
 
     # Check leading byte/prefix comparisons on any account-data buffer or account data borrow
@@ -851,10 +932,16 @@ def _check_native_missing_discriminator(
         qualifier = (m.group("qualifier") or "").strip()
         method = m.group("method")
 
-        # Skip instruction enum deserialization and built-in SPL Token Pack::unpack (which checks is_initialized)
+        # Skip instruction enum deserialization and built-in SPL Token / Token-2022 Pack::unpack (which checks is_initialized)
         if re.search(r"Instruction\b", qualifier):
             continue
-        if method == "unpack" and re.search(r"\bspl_token(?:_2022)?::state::", qualifier):
+        if method == "unpack" and re.search(
+            r"\bspl_token(?:_2022)?::state::|\b(?:Pod)?StateWithExtensions(?:Mut)?\s*::\s*<\s*(?:[A-Za-z0-9_]+::)*(?:Mint|Account)\s*>",
+            qualifier,
+        ):
+            continue
+        # Skip Borsh-tagged Solana Stake Program enum deserialization (`StakeStateV2` / `StakeState`)
+        if re.search(r"\bStakeState(?:V2)?\b", body[m.start() : m.end()]):
             continue
 
         open_idx = m.end() - 1
@@ -873,13 +960,13 @@ def _check_native_missing_discriminator(
         ):
             continue
 
-        # Detect optional bound state variable `let [mut] state = ...`
-        line_start = body.rfind("\n", 0, m.start()) + 1
-        stmt_prefix = body[line_start : m.start()]
+        # Detect optional bound state variable `let [mut] state = ...` (supports multiline rustfmt)
+        stmt_start = max(body.rfind(";", 0, m.start()), body.rfind("{", 0, m.start()), body.rfind("}", 0, m.start())) + 1
+        stmt_prefix = body[stmt_start : m.start()]
         st_m = re.search(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=", stmt_prefix)
         state_var = st_m.group(1) if st_m else None
 
-        if _has_discriminator_guard(body, list(dvar_names), list(all_acc_names), state_var):
+        if _has_discriminator_guard(body, list(dvar_names), list(all_acc_names), state_var, ir=ir):
             continue
         if method in {"unpack", "unpack_from_slice"} and _struct_unpack_has_guard(ir, qualifier):
             continue
