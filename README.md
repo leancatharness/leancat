@@ -25,6 +25,7 @@
   <a href="#offline-exploit-poc-generator-leancat-poc--poc">Exploit PoCs</a> &bull;
   <a href="#aeneas-implementation-proofs-leancat-aeneas---verify-impl">Aeneas</a> &bull;
   <a href="#github-action-actionyml--ci-gate-mode-leancat-ci">GitHub Action</a> &bull;
+  <a href="#mcp-server-mode-claude-code-cursor-codex--antigravity">MCP Server</a> &bull;
   <a href="#solana-security-benchmark-suite-leancat-bench">Benchmarks</a>
 </p>
 
@@ -54,6 +55,7 @@ flowchart LR
 | **Inline Rust Contracts & Lean 4** | Zero-overhead `/// @leancat` (`requires` / `ensures` / `invariant` / `total`) doc contracts; `lean -DwarningAsError=true` with `0 sorryAx`; `.verdict.axioms` trust receipts; `--only` per-goal LLM proof repair with frozen-spec locks. | `leancat contracts` · `leancat verify` |
 | **Aeneas Implementation Proofs** | Classifies Aeneas readiness, exports compilable pure-Rust functional cores, drives `charon` + `aeneas`, detects refinement drift, and proves contracts directly on extracted Lean 4 definitions. | `leancat aeneas --verify-impl` |
 | **CI Gate & Benchmarks** | Drop-in GitHub Composite Action (`action.yml`), SARIF upload, PR comments, `.verdict.axioms` CI gating, and a 60-case reproducible Solana benchmark harness with optional live Lean 4 proof rates. | `leancat ci` · `leancat bench` |
+| **MCP Server Mode** | Zero-dependency read-only Model Context Protocol (MCP) stdio server exposing 8 audit, call-graph, PoC, contract, Lean 4, Aeneas, exploit, and doctor tools, 12 exploit resources, and 2 workflow prompts for coding agents. | `leancat mcp` |
 
 ---
 
@@ -292,6 +294,44 @@ You can also invoke the CI gate directly via `leancat ci` (`0` = pass, `1` = gat
   --approval .leancat/anchor-limit/approval.json
 ```
 
+## MCP Server Mode (Claude Code, Cursor, Codex & Antigravity)
+
+Run LEAN CAT as a zero-dependency, read-only **Model Context Protocol (MCP)** JSON-RPC 2.0 server over dual-framed stdio (auto-detects newline-delimited JSON-RPC and LSP `Content-Length` framing). Coding agents can audit Solana programs, inspect cross-file call graphs, generate offline PoCs, compile `/// @leancat` contracts, and verify Lean 4 proofs (`0 sorryAx`) without writing to target repositories:
+
+- **8 Read-Only MCP Tools** (`readOnlyHint: true`, `destructiveHint: false`):
+  - `leancat_audit` — Deterministic Solana Rust / Lean 4 audit, readiness grade, workspace graph summary, matched exploits, and FV triage.
+  - `leancat_graph` — Cross-file call graph, shared-state writers/readers, PDA namespaces, and propagated helper guards (`leancat.workspace-graph.v1`).
+  - `leancat_poc` — Offline LiteSVM, Anchor, or `solana-program-test` exploit PoC harnesses generated in memory (`leancat.poc.v1`).
+  - `leancat_contracts` — Inline `/// @leancat` contract parser and compiled Lean 4 theorem signatures (`leancat.contracts.v1`).
+  - `leancat_verify` — Live Lean 4 verification (`lean -DwarningAsError=true`, `0 sorryAx`) in an ephemeral temp directory with full `.verdict.axioms` trust receipt.
+  - `leancat_aeneas` — Charon + Aeneas readiness, functional-core refactor hints, and optional `verify_impl` implementation proofs (`leancat.aeneas.v1`).
+  - `leancat_exploits` — Search or list the 12 historic Solana exploit playbooks (`leancat.exploits.v1`).
+  - `leancat_doctor` — LEAN CAT version, Lean 4 / Aeneas toolchain status, and strictly masked BYOK configuration (never exposes raw API keys).
+- **12 Exploit Resources & 2 Workflow Prompts**: Exposes every historic Solana post-mortem playbook as `leancat://exploits/<playbook_id>` (e.g., `leancat://exploits/EXP-WORMHOLE`) plus guided `solana-audit-workflow` and `solana-pr-security-review` prompts.
+- **Workspace Jail & Safe Defaults**: Pass `--root <dir>` to confine all local file access (blocking `../` traversal and symlink escapes). Remote GitHub URLs are disabled by default unless `--allow-remote` is explicitly passed.
+
+```sh
+# Print ready-to-paste MCP client configuration snippets
+./leancat mcp --print-config claude
+./leancat mcp --print-config cursor --root /path/to/solana-repo
+./leancat mcp --print-config codex --root /path/to/solana-repo
+./leancat mcp --print-config antigravity --root /path/to/solana-repo
+
+# Or run the stdio MCP server directly (optionally jailed to a workspace root)
+./leancat mcp --root /path/to/solana-repo
+```
+
+```json
+{
+  "mcpServers": {
+    "leancat": {
+      "command": "leancat",
+      "args": ["mcp", "--root", "/path/to/solana-repo"]
+    }
+  }
+}
+```
+
 ## Solana Security Benchmark Suite (`leancat bench`)
 
 Run the reproducible paired vulnerable/safe Solana benchmark harness across all 4 suites (`baseline`, `postmortems`, `contracts`, `multifile`) and optionally verify live Lean 4 proofs (`--verify-lean`):
@@ -328,6 +368,7 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 | Command | Purpose |
 | :--- | :--- |
 | `/connect` · `/config` · `/doctor` | Configure masked BYOK providers/roles (`default`, `skeptic`, `prover`) and inspect Lean 4 / git / Aeneas status |
+| `/mcp [claude\|cursor\|codex\|antigravity]` | Print copy-pasteable MCP server setup config (auto-passing `--root` when a local workspace is open) |
 | `/open <path\|github-url>` | Ingest and audit any local Solana/Lean repo, `.rs`/`.lean` files, or GitHub URL |
 | `/audit --llm` · `/audit --agentic` | Run multi-pass BYOK specialist audit + cross-model Adversarial Skeptic (+ read-only tool loop) |
 | `/findings` · `/finding LC-001` | Browse findings, root causes, attack scenarios, skeptic notes, and Rust patches |

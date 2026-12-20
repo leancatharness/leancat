@@ -48,6 +48,11 @@ from leancat.config import (
 )
 from leancat.html_report import render_html_report
 from leancat.ingest import AuditWorkspace, ingest_target, is_github_url
+from leancat.mcp import (
+    SUPPORTED_MCP_CLIENTS,
+    render_mcp_client_config,
+    serve_mcp_stdio,
+)
 from leancat.poc import SUPPORTED_HARNESSES, generate_poc_suite, write_poc_files
 from leancat.propose import (
     build_fv_proposal,
@@ -708,6 +713,36 @@ def _handle_console_doctor(view: View, arg: str) -> None:
         _render_doctor(view, report)
 
 
+def _handle_console_mcp(
+    view: View,
+    arg: str,
+    *,
+    workspace: Optional[AuditWorkspace] = None,
+) -> None:
+    tokens = shlex.split(arg) if arg else []
+    if len(tokens) > 1:
+        raise ValueError(
+            f"Usage: /mcp [{'|'.join(SUPPORTED_MCP_CLIENTS)}]"
+        )
+    client = tokens[0].lower() if tokens else "claude"
+    if client not in SUPPORTED_MCP_CLIENTS:
+        raise ValueError(
+            f"unknown MCP client {client!r}; choose from: {', '.join(SUPPORTED_MCP_CLIENTS)}"
+        )
+    mcp_root: Optional[Path] = None
+    if (
+        workspace is not None
+        and workspace.source_kind in ("local_dir", "local_files")
+        and workspace.root.is_dir()
+    ):
+        mcp_root = workspace.root
+    snippet = render_mcp_client_config(client, root=mcp_root)
+    view.write()
+    root_note = f" · workspace jail: {mcp_root}" if mcp_root is not None else ""
+    view.para(f"MCP SERVER SETUP ({client.upper()}){root_note}", "blue", 2)
+    view.write(_strip_tty_controls(snippet).rstrip("\n"))
+
+
 def _handle_console_exploits(
     view: View,
     arg: str,
@@ -1205,6 +1240,13 @@ def console(
                     continue
                 if verb == "doctor":
                     _handle_console_doctor(view, arg)
+                    continue
+                if verb == "mcp":
+                    _handle_console_mcp(
+                        view,
+                        arg,
+                        workspace=workspace if mode == "solana" else None,
+                    )
                     continue
                 if verb == "exploits":
                     _handle_console_exploits(
@@ -1785,6 +1827,26 @@ def _run_doctor_command(args: argparse.Namespace) -> int:
     else:
         _render_doctor(View(), report)
     return 0
+
+
+def _run_mcp_command(args: argparse.Namespace) -> int:
+    if args.print_config:
+        snippet = render_mcp_client_config(args.print_config, root=args.root)
+        sys.stdout.write(snippet)
+        sys.stdout.flush()
+        return 0
+    root_path: Optional[Path] = None
+    if args.root is not None:
+        candidate = Path(args.root).expanduser()
+        if not candidate.exists() or not candidate.is_dir():
+            raise ValueError(
+                f"MCP workspace root does not exist or is not a directory: {args.root}"
+            )
+        root_path = candidate.resolve(strict=True)
+    try:
+        return serve_mcp_stdio(root=root_path, allow_remote=bool(args.allow_remote))
+    except KeyboardInterrupt:
+        return 0
 
 
 def _run_exploits_command(args: argparse.Namespace) -> int:
@@ -2732,6 +2794,34 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--case", choices=CASE_NAMES, default=None, help="optional synthetic case to preload")
     ui.add_argument("--open", dest="open_target", help="optional local Solana path or GitHub URL to preload")
 
+    # Model Context Protocol (MCP) stdio server
+    mcp_cmd = commands.add_parser(
+        "mcp",
+        help="run LEAN CAT as a read-only Model Context Protocol (MCP) stdio server or print client configs",
+    )
+    mcp_cmd.add_argument(
+        "--root",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="optional workspace directory jail restricting all local file access in MCP mode",
+    )
+    mcp_cmd.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="allow remote GitHub URL targets in MCP mode (disabled by default)",
+    )
+    mcp_cmd.add_argument(
+        "--print-config",
+        choices=SUPPORTED_MCP_CLIENTS,
+        default=None,
+        metavar="CLIENT",
+        help=(
+            "print copy-pasteable MCP client setup config "
+            f"({', '.join(SUPPORTED_MCP_CLIENTS)}) and exit"
+        ),
+    )
+
     # Built-in formal-review fixture commands
     plan = commands.add_parser("plan", help="ask LLM for a proposed property plan (leancat.plan.v1)")
     plan.add_argument("input_dir", type=Path)
@@ -2805,6 +2895,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_aeneas_command(args)
         if args.command == "bench":
             return _run_bench_command(args)
+        if args.command == "mcp":
+            return _run_mcp_command(args)
         if args.command == "demo-check":
             demo_script = ROOT / "scripts/check-demo.sh"
             if not demo_script.is_file():

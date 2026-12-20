@@ -195,6 +195,7 @@ class View:
             "/connect          Connect a BYOK LLM provider (Google, Anthropic, OpenAI, ...)",
             "/config           Show masked BYOK configuration & cross-model routes",
             "/doctor           Check connected providers, Lean 4 / Aeneas toolchain, and git",
+            "/mcp [claude|cursor|codex|antigravity]  Print MCP server setup config",
             "/audit [--llm]    Re-run security audit (--llm or --agentic opts in)",
             "/findings         List audit findings or proposed properties",
             "/finding LC-001   Inspect a Solana security finding in detail",
