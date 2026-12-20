@@ -18,12 +18,21 @@ CANONICAL_PROVIDERS: Tuple[str, ...] = (
     "anthropic",
     "openai",
     "openrouter",
+    "nous",
     "ollama",
+    "openai-compat",
     "codex",
 )
 
 PROVIDER_ALIASES: Dict[str, str] = {
     "google": "gemini",
+    "hermes": "nous",
+    "vllm": "openai-compat",
+    "lmstudio": "openai-compat",
+    "llamacpp": "openai-compat",
+    "local": "openai-compat",
+    "custom": "openai-compat",
+    "abliterated": "openai-compat",
 }
 
 PROVIDER_CHOICES: Tuple[str, ...] = (
@@ -32,7 +41,16 @@ PROVIDER_CHOICES: Tuple[str, ...] = (
     "anthropic",
     "openai",
     "openrouter",
+    "nous",
+    "hermes",
     "ollama",
+    "openai-compat",
+    "vllm",
+    "lmstudio",
+    "llamacpp",
+    "local",
+    "custom",
+    "abliterated",
     "codex",
 )
 
@@ -41,7 +59,9 @@ PROVIDER_LABELS: Dict[str, str] = {
     "anthropic": "Anthropic Claude",
     "openai": "OpenAI",
     "openrouter": "OpenRouter",
+    "nous": "Nous / Hermes",
     "ollama": "Ollama (Local)",
+    "openai-compat": "OpenAI-Compatible",
     "codex": "Codex CLI",
 }
 
@@ -50,7 +70,9 @@ DEFAULT_MODELS: Dict[str, str] = {
     "anthropic": "claude-sonnet-4-20250514",
     "openai": "gpt-4.1",
     "openrouter": "anthropic/claude-sonnet-4",
+    "nous": "Hermes-3-Llama-3.1-70B",
     "ollama": "qwen2.5-coder:32b",
+    "openai-compat": "qwen2.5-coder-32b-abliterated",
     "codex": "codex-cli",
 }
 
@@ -59,7 +81,9 @@ PROVIDER_ENV_VARS: Dict[str, Tuple[str, ...]] = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
+    "nous": ("NOUS_API_KEY",),
     "ollama": ("OLLAMA_API_KEY",),
+    "openai-compat": ("OPENAI_COMPAT_API_KEY", "LOCAL_LLM_API_KEY"),
     "codex": (),
 }
 
@@ -68,7 +92,9 @@ BASE_URL_ENV_VARS: Dict[str, str] = {
     "anthropic": "ANTHROPIC_BASE_URL",
     "openai": "OPENAI_BASE_URL",
     "openrouter": "OPENROUTER_BASE_URL",
+    "nous": "NOUS_BASE_URL",
     "ollama": "OLLAMA_BASE_URL",
+    "openai-compat": "OPENAI_COMPAT_BASE_URL",
 }
 
 DEFAULT_BASE_URLS: Dict[str, str] = {
@@ -76,7 +102,9 @@ DEFAULT_BASE_URLS: Dict[str, str] = {
     "anthropic": "https://api.anthropic.com",
     "openai": "https://api.openai.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
+    "nous": "https://inference-api.nousresearch.com/v1",
     "ollama": "http://localhost:11434/v1",
+    "openai-compat": "http://localhost:1234/v1",
 }
 
 VALID_ROLES: Tuple[str, ...] = ("auditor", "skeptic", "prover")
@@ -428,6 +456,8 @@ def get_api_key(provider: str, cfg: Optional[Dict[str, Any]] = None) -> Optional
         return saved
     if canonical == "ollama":
         return "ollama"
+    if canonical == "openai-compat":
+        return "local"
     return None
 
 
@@ -474,8 +504,8 @@ def set_provider_config(
     if base_url is not None:
         if base_url.strip():
             cfg["base_urls"][canonical] = validate_base_url(base_url)
-    elif canonical == "ollama" and "ollama" not in cfg["base_urls"]:
-        cfg["base_urls"]["ollama"] = DEFAULT_BASE_URLS["ollama"]
+    elif canonical in ("ollama", "openai-compat") and canonical not in cfg["base_urls"]:
+        cfg["base_urls"][canonical] = DEFAULT_BASE_URLS[canonical]
 
     stripped_model = model.strip() if isinstance(model, str) and model.strip() else None
 
@@ -527,14 +557,22 @@ def reset_config() -> Path:
     return path
 
 
+def _is_optional_key_provider_configured(loaded: Dict[str, Any], prov: str) -> bool:
+    url_env = BASE_URL_ENV_VARS.get(prov)
+    if url_env and os.environ.get(url_env, "").strip():
+        return True
+    _, key_val = _env_api_key_info(prov)
+    if key_val:
+        return True
+    if prov in loaded["keys"] or prov in loaded["base_urls"] or prov in loaded["models"]:
+        return True
+    if loaded.get("default_provider") == prov:
+        return True
+    return any(spec.get("provider") == prov for spec in loaded["roles"].values())
+
+
 def _is_ollama_configured(loaded: Dict[str, Any]) -> bool:
-    if os.environ.get("OLLAMA_BASE_URL", "").strip() or os.environ.get("OLLAMA_API_KEY", "").strip():
-        return True
-    if "ollama" in loaded["keys"] or "ollama" in loaded["base_urls"] or "ollama" in loaded["models"]:
-        return True
-    if loaded.get("default_provider") == "ollama":
-        return True
-    return any(spec.get("provider") == "ollama" for spec in loaded["roles"].values())
+    return _is_optional_key_provider_configured(loaded, "ollama")
 
 
 def _is_codex_configured(loaded: Dict[str, Any]) -> bool:
@@ -544,13 +582,15 @@ def _is_codex_configured(loaded: Dict[str, Any]) -> bool:
 
 
 def has_configured_llm(cfg: Optional[Dict[str, Any]] = None) -> bool:
-    """Return True if any API key (env or saved config) or configured Ollama endpoint exists."""
+    """Return True if any API key (env or saved config) or configured local endpoint exists."""
     loaded = _normalize_config_dict(cfg) if cfg is not None else load_config()
-    for prov in ("gemini", "anthropic", "openai", "openrouter"):
+    for prov in ("gemini", "anthropic", "openai", "openrouter", "nous"):
         _, env_val = _env_api_key_info(prov)
         if env_val or loaded["keys"].get(prov):
             return True
-    if _is_ollama_configured(loaded):
+    if _is_optional_key_provider_configured(loaded, "ollama"):
+        return True
+    if _is_optional_key_provider_configured(loaded, "openai-compat"):
         return True
     if _is_codex_configured(loaded):
         return True
@@ -619,8 +659,8 @@ def public_config_view(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if url_env_var and url_env_val:
             env_overrides[url_env_var] = _sanitize_url(url_env_val.rstrip("/")) or ""
 
-        if prov == "ollama":
-            configured = _is_ollama_configured(loaded)
+        if prov in ("ollama", "openai-compat"):
+            configured = _is_optional_key_provider_configured(loaded, prov)
             if env_key:
                 source = "env"
                 key_preview = masked_key(env_key)

@@ -1115,6 +1115,100 @@ class CrossModelAuditAndCliIntegrationTests(unittest.TestCase):
         self.assertEqual(reset_proc.returncode, 0, f"config --reset failed: {reset_proc.stderr}")
         self.assertFalse(self.cfg_file.exists())
 
+    def test_nous_hermes_and_abliterated_openai_compat_adapters_and_think_stripping(self) -> None:
+        from leancat.config import normalize_provider
+        from leancat.providers import _extract_json_object, call_structured_llm
+
+        # 1. Alias normalization for Hermes/Nous and abliterated/local OpenAI-compat servers
+        self.assertEqual(normalize_provider("hermes"), "nous")
+        self.assertEqual(normalize_provider("nous"), "nous")
+        for alias in ("openai-compat", "vllm", "lmstudio", "llamacpp", "local", "custom", "abliterated"):
+            self.assertEqual(normalize_provider(alias), "openai-compat")
+
+        # 2. CLI connect works for abliterated/local without requiring an API key
+        conn = self._run_cli(
+            "connect",
+            "--provider",
+            "abliterated",
+            "--base-url",
+            "http://localhost:1234/v1",
+            "--model",
+            "qwen2.5-coder-32b-abliterated",
+            "--json",
+        )
+        self.assertEqual(conn.returncode, 0, conn.stderr)
+        cfg_data = json.loads(conn.stdout)
+        self.assertEqual(cfg_data["default_provider"], "openai-compat")
+        self.assertTrue(cfg_data["providers"]["openai-compat"]["configured"])
+        self.assertEqual(
+            cfg_data["providers"]["openai-compat"]["model"],
+            "qwen2.5-coder-32b-abliterated",
+        )
+
+        # 3. <think> / <reasoning> stripping + fenced JSON extraction for abliterated reasoning models
+        raw_reasoning = (
+            "<think>Let me analyze the Solana account owner constraint...</think>\n"
+            "Here is the structured audit result:\n"
+            "```json\n{\"ok\": true, \"findings\": [\"SOL-001\"]}\n```"
+        )
+        self.assertEqual(_extract_json_object(raw_reasoning), {"ok": True, "findings": ["SOL-001"]})
+
+        # 4. OpenAI-compatible HTTP 400 fallback drops strict response_format and succeeds on retry
+        posted_payloads = []
+
+        def fake_http_post(url, payload, headers, timeout=180, *, secrets=()):
+            posted_payloads.append((url, payload, headers))
+            if "response_format" in payload:
+                raise ValueError("provider HTTP error 400; check API key, model name, and quota")
+            return {
+                "model": "qwen2.5-coder-32b-abliterated",
+                "choices": [
+                    {
+                        "message": {
+                            "content": "<think>reasoning</think>\n{\"verdict\": \"confirmed\"}"
+                        }
+                    }
+                ],
+            }
+
+        with mock.patch.dict(os.environ, self.clean_env, clear=True):
+            with mock.patch("leancat.providers._http_json_post", side_effect=fake_http_post):
+                resp = call_structured_llm(
+                    "Audit this Solana program.",
+                    {"type": "object", "properties": {"verdict": {"type": "string"}}},
+                    provider="abliterated",
+                    model="qwen2.5-coder-32b-abliterated",
+                )
+        self.assertEqual(resp.provider, "openai-compat")
+        self.assertEqual(resp.data, {"verdict": "confirmed"})
+        self.assertEqual(len(posted_payloads), 2)
+        self.assertEqual(posted_payloads[0][0], "http://localhost:1234/v1/chat/completions")
+        self.assertIn("response_format", posted_payloads[0][1])
+        self.assertNotIn("response_format", posted_payloads[1][1])
+
+        # 5. Nous / Hermes native adapter uses NOUS_API_KEY and inference-api.nousresearch.com/v1
+        nous_calls = []
+
+        def fake_nous_post(url, payload, headers, timeout=180, *, secrets=()):
+            nous_calls.append((url, payload, headers, secrets))
+            return {
+                "model": "Hermes-3-Llama-3.1-70B",
+                "choices": [{"message": {"content": '{"status": "ok"}'}}],
+            }
+
+        nous_env = {**self.clean_env, "NOUS_API_KEY": "nous-test-secret-9999"}
+        with mock.patch.dict(os.environ, nous_env, clear=True):
+            with mock.patch("leancat.providers._http_json_post", side_effect=fake_nous_post):
+                resp_nous = call_structured_llm(
+                    "Review this Anchor vault.",
+                    {"type": "object", "properties": {"status": {"type": "string"}}},
+                    provider="hermes",
+                )
+        self.assertEqual(resp_nous.provider, "nous")
+        self.assertEqual(resp_nous.data, {"status": "ok"})
+        self.assertEqual(nous_calls[0][0], "https://inference-api.nousresearch.com/v1/chat/completions")
+        self.assertEqual(nous_calls[0][2]["Authorization"], "Bearer nous-test-secret-9999")
+
 
 if __name__ == "__main__":
     unittest.main()

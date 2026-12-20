@@ -1596,10 +1596,10 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
 class TestMCPCLIPrintConfig(unittest.TestCase):
     """Test `leancat mcp --print-config` for all 5 clients (with & without --root) and CLI error guards."""
 
-    def test_print_config_all_five_clients_without_and_with_root(self) -> None:
+    def test_print_config_all_six_clients_without_and_with_root(self) -> None:
         self.assertEqual(
             SUPPORTED_MCP_CLIENTS,
-            ("claude", "cursor", "codex", "antigravity", "generic"),
+            ("claude", "cursor", "codex", "antigravity", "hermes", "generic"),
         )
         with tempfile.TemporaryDirectory() as tmp:
             jail_root = Path(tmp).resolve()
@@ -1649,6 +1649,14 @@ class TestMCPCLIPrintConfig(unittest.TestCase):
                     self.assertIn('command = "leancat"', out_plain)
                     self.assertIn('args = ["mcp"]', out_plain)
                     self.assertIn("[mcp_servers.leancat]", out_rooted)
+                    self.assertIn("--root", out_rooted)
+                    self.assertIn(resolved_root_str, out_rooted)
+                elif client == "hermes":
+                    self.assertIn("mcp_servers:", out_plain)
+                    self.assertIn("  leancat:", out_plain)
+                    self.assertIn('    command: "leancat"', out_plain)
+                    self.assertIn('    args: ["mcp"]', out_plain)
+                    self.assertIn("mcp_servers:", out_rooted)
                     self.assertIn("--root", out_rooted)
                     self.assertIn(resolved_root_str, out_rooted)
                 else:
@@ -1742,7 +1750,7 @@ class TestMCPCLIPrintConfig(unittest.TestCase):
                     proc_rem.stdout,
                     render_mcp_client_config(client, root=jail_root, allow_remote=True),
                 )
-                if client == "codex":
+                if client in ("codex", "hermes"):
                     self.assertIn('"--allow-remote"', proc_rem.stdout)
                     self.assertIn(resolved_root_str, proc_rem.stdout)
                 else:
@@ -1751,6 +1759,26 @@ class TestMCPCLIPrintConfig(unittest.TestCase):
                         parsed["mcpServers"]["leancat"]["args"],
                         ["mcp", "--root", resolved_root_str, "--allow-remote"],
                     )
+
+    def test_print_skill_hermes_matches_bundled_skill_file(self) -> None:
+        from leancat.mcp import render_hermes_skill
+
+        proc = subprocess.run(
+            [sys.executable, str(CLI_SCRIPT), "mcp", "--print-skill", "hermes"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(ROOT),
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(proc.stdout, render_hermes_skill())
+        self.assertIn("name: leancat", proc.stdout)
+        self.assertIn("leancat_audit", proc.stdout)
+        self.assertIn("leancat_verify", proc.stdout)
+        bundled = (ROOT / "integrations/hermes/SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(proc.stdout, bundled)
 
     def test_cli_invalid_root_exits_2_on_stderr_with_empty_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

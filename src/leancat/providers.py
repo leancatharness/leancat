@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -13,7 +14,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from leancat.config import (
     DEFAULT_BASE_URLS,
@@ -139,16 +140,26 @@ def detect_provider(preferred: Optional[str] = None) -> str:
         return "gemini"
     if os.environ.get("OPENROUTER_API_KEY", "").strip():
         return "openrouter"
+    if os.environ.get("NOUS_API_KEY", "").strip():
+        return "nous"
     if os.environ.get("OLLAMA_BASE_URL", "").strip() or os.environ.get("OLLAMA_API_KEY", "").strip():
         return "ollama"
+    if (
+        os.environ.get("OPENAI_COMPAT_BASE_URL", "").strip()
+        or os.environ.get("OPENAI_COMPAT_API_KEY", "").strip()
+        or os.environ.get("LOCAL_LLM_API_KEY", "").strip()
+    ):
+        return "openai-compat"
 
     saved_keys = cfg.get("keys") or {}
     saved_urls = cfg.get("base_urls") or {}
-    for candidate in ("anthropic", "openai", "gemini", "openrouter"):
+    for candidate in ("anthropic", "openai", "gemini", "openrouter", "nous"):
         if saved_keys.get(candidate):
             return candidate
     if saved_keys.get("ollama") or saved_urls.get("ollama"):
         return "ollama"
+    if saved_keys.get("openai-compat") or saved_urls.get("openai-compat"):
+        return "openai-compat"
 
     try:
         codex_executable()
@@ -156,9 +167,9 @@ def detect_provider(preferred: Optional[str] = None) -> str:
     except ValueError as exc:
         raise ValueError(
             "No LLM provider available. Run `leancat connect`, set ANTHROPIC_API_KEY, "
-            "OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY, OPENROUTER_API_KEY, or "
-            "OLLAMA_BASE_URL, sign into Codex CLI, or run with --offline for deterministic "
-            "static analysis."
+            "OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY, OPENROUTER_API_KEY, NOUS_API_KEY, "
+            "OLLAMA_BASE_URL, or OPENAI_COMPAT_BASE_URL, sign into Codex CLI, or run with "
+            "--offline for deterministic static analysis."
         ) from exc
 
 
@@ -210,23 +221,45 @@ def _http_json_post(
         raise ValueError(f"provider request failed: {detail}") from None
 
 
+_THINK_BLOCK_RE = re.compile(
+    r"(?is)<(?:think|thinking|reasoning)>.*?</(?:think|thinking|reasoning)>"
+)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+
+
 def _extract_json_object(text: Any) -> Dict[str, Any]:
     if isinstance(text, dict):
         return text
     if not isinstance(text, str):
         raise ValueError("provider returned non-text structured content")
-    cleaned = text.strip()
+    # Strip chain-of-thought blocks emitted by reasoning / abliterated open-weight models
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         if len(lines) >= 3 and lines[-1].strip() == "```":
             cleaned = "\n".join(lines[1:-1]).strip()
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        raise ValueError("provider returned invalid structured JSON") from None
-    if not isinstance(parsed, dict):
+    candidates: List[str] = [cleaned]
+    for match in _FENCED_JSON_RE.finditer(cleaned):
+        candidates.append(match.group(1).strip())
+
+    # Fallback: extract first balanced JSON object when models include brief prose
+    first_brace = cleaned.find("{")
+    last_brace = cleaned.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(cleaned[first_brace : last_brace + 1])
+
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
         raise ValueError("provider structured response must be a JSON object")
-    return parsed
+
+    raise ValueError("provider returned invalid structured JSON")
 
 
 def _chat_completions_url(base_url: str, *, require_v1: bool = False) -> str:
@@ -238,19 +271,61 @@ def _chat_completions_url(base_url: str, *, require_v1: bool = False) -> str:
     return f"{clean}/chat/completions"
 
 
-def _openai_compatible_payload(prompt: str, schema: Dict[str, Any], model: str) -> Dict[str, Any]:
-    return {
+def _openai_compatible_payload(
+    prompt: str,
+    schema: Dict[str, Any],
+    model: str,
+    *,
+    include_response_format: bool = True,
+) -> Dict[str, Any]:
+    user_content = prompt
+    if not include_response_format:
+        schema_json = json.dumps(schema, separators=(",", ":"))
+        user_content = (
+            f"{prompt}\n\n"
+            "Return ONLY a single valid JSON object matching this JSON Schema "
+            f"(no prose, no markdown fences): {schema_json}"
+        )
+    payload: Dict[str, Any] = {
         "model": model,
         "temperature": 0,
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": user_content},
         ],
-        "response_format": {
+    }
+    if include_response_format:
+        payload["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": "leancat_output", "strict": True, "schema": schema},
-        },
-    }
+        }
+    return payload
+
+
+def _post_openai_compatible_with_fallback(
+    url: str,
+    prompt: str,
+    schema: Dict[str, Any],
+    model: str,
+    headers: Dict[str, str],
+    timeout: int,
+    *,
+    secrets: Sequence[Optional[str]] = (),
+) -> Dict[str, Any]:
+    """Post to an OpenAI-compatible server, retrying without strict json_schema on HTTP 400/422."""
+    strict_payload = _openai_compatible_payload(prompt, schema, model, include_response_format=True)
+    try:
+        return _http_json_post(url, strict_payload, headers, timeout=timeout, secrets=secrets)
+    except ValueError as exc:
+        msg = str(exc)
+        if any(f"HTTP error {code}" in msg for code in (400, 422)):
+            fallback_payload = _openai_compatible_payload(
+                prompt, schema, model, include_response_format=False
+            )
+            return _http_json_post(
+                url, fallback_payload, headers, timeout=timeout, secrets=secrets
+            )
+        raise
 
 
 def _parse_chat_completion_response(
@@ -287,8 +362,12 @@ def call_structured_llm(
         return _call_gemini(prompt, schema, chosen_model, timeout, cfg=cfg)
     if chosen == "openrouter":
         return _call_openrouter(prompt, schema, chosen_model, timeout, cfg=cfg)
+    if chosen == "nous":
+        return _call_nous(prompt, schema, chosen_model, timeout, cfg=cfg)
     if chosen == "ollama":
         return _call_ollama(prompt, schema, chosen_model, timeout, cfg=cfg)
+    if chosen == "openai-compat":
+        return _call_openai_compat(prompt, schema, chosen_model, timeout, cfg=cfg)
     raise ValueError(f"unsupported provider: {chosen}")
 
 
@@ -512,6 +591,32 @@ def _call_openrouter(
     return _parse_chat_completion_response(resp, "openrouter", model)
 
 
+def _call_nous(
+    prompt: str,
+    schema: Dict[str, Any],
+    model: str,
+    timeout: int,
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> ProviderResponse:
+    api_key = get_api_key("nous", cfg=cfg)
+    if not api_key:
+        raise ValueError(
+            "Nous / Hermes API key is not configured. Set NOUS_API_KEY or run `leancat connect --provider nous`."
+        )
+    base_url = get_base_url("nous", cfg=cfg) or DEFAULT_BASE_URLS["nous"]
+    resp = _post_openai_compatible_with_fallback(
+        _chat_completions_url(base_url),
+        prompt,
+        schema,
+        model,
+        {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        timeout=timeout,
+        secrets=(api_key,),
+    )
+    return _parse_chat_completion_response(resp, "nous", model)
+
+
 def _call_ollama(
     prompt: str,
     schema: Dict[str, Any],
@@ -522,13 +627,43 @@ def _call_ollama(
 ) -> ProviderResponse:
     api_key = get_api_key("ollama", cfg=cfg) or "ollama"
     base_url = get_base_url("ollama", cfg=cfg) or DEFAULT_BASE_URLS["ollama"]
-    payload = _openai_compatible_payload(prompt, schema, model)
     secrets_to_scrub = (api_key,) if api_key != "ollama" else ()
-    resp = _http_json_post(
+    resp = _post_openai_compatible_with_fallback(
         _chat_completions_url(base_url, require_v1=True),
-        payload,
+        prompt,
+        schema,
+        model,
         {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         timeout=timeout,
         secrets=secrets_to_scrub,
     )
     return _parse_chat_completion_response(resp, "ollama", model)
+
+
+def _call_openai_compat(
+    prompt: str,
+    schema: Dict[str, Any],
+    model: str,
+    timeout: int,
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> ProviderResponse:
+    api_key = get_api_key("openai-compat", cfg=cfg) or "local"
+    base_url = get_base_url("openai-compat", cfg=cfg) or DEFAULT_BASE_URLS["openai-compat"]
+    headers = {"Content-Type": "application/json"}
+    secrets_to_scrub: Tuple[str, ...] = ()
+    if api_key and api_key != "local":
+        headers["Authorization"] = f"Bearer {api_key}"
+        secrets_to_scrub = (api_key,)
+    else:
+        headers["Authorization"] = "Bearer local"
+    resp = _post_openai_compatible_with_fallback(
+        _chat_completions_url(base_url),
+        prompt,
+        schema,
+        model,
+        headers,
+        timeout=timeout,
+        secrets=secrets_to_scrub,
+    )
+    return _parse_chat_completion_response(resp, "openai-compat", model)

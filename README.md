@@ -79,7 +79,7 @@ pip install -e .
 
 ## BYOK Harness Setup (`connect`, `config`, `doctor`)
 
-Connect any supported provider once via `leancat connect` (stored locally with strict `0600` file permissions under `~/.config/leancat/config.json`, or override with `LEANCAT_CONFIG`), or supply standard environment variables (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_BASE_URL`):
+Connect any supported provider once via `leancat connect` (stored locally with strict `0600` file permissions under `~/.config/leancat/config.json`, or override with `LEANCAT_CONFIG`), or supply standard environment variables (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `NOUS_API_KEY`, `OLLAMA_BASE_URL`, `OPENAI_COMPAT_BASE_URL`):
 
 ```sh
 # Connect your preferred primary auditor (interactive getpass prompt if --api-key is omitted)
@@ -87,10 +87,17 @@ Connect any supported provider once via `leancat connect` (stored locally with s
 ./leancat connect --provider anthropic --model claude-sonnet-4-20250514
 ./leancat connect --provider openai --model gpt-4.1
 ./leancat connect --provider openrouter --model anthropic/claude-sonnet-4
+./leancat connect --provider nous --model Hermes-3-Llama-3.1-70B
 ./leancat connect --provider ollama --model qwen2.5-coder:32b --base-url http://localhost:11434
 ./leancat connect --provider codex
 
-# Optional: pin separate models for cross-model adversarial skeptic & Lean 4 prover roles
+# Connect local or self-hosted abliterated / open-weight models via LM Studio, vLLM, or llama.cpp
+# (aliases: openai-compat, vllm, lmstudio, llamacpp, local, custom, abliterated; API key optional)
+./leancat connect --provider abliterated \
+  --base-url http://localhost:1234/v1 \
+  --model qwen2.5-coder-32b-abliterated
+
+# Optional: pair an abliterated local auditor with a frontier Adversarial Skeptic & Lean 4 prover
 ./leancat connect --provider google --role skeptic --model gemini-2.5-pro
 ./leancat connect --provider anthropic --role prover --model claude-sonnet-4-20250514
 
@@ -294,7 +301,7 @@ You can also invoke the CI gate directly via `leancat ci` (`0` = pass, `1` = gat
   --approval .leancat/anchor-limit/approval.json
 ```
 
-## MCP Server Mode (Claude Code, Cursor, Codex & Antigravity)
+## MCP Server Mode (Claude Code, Cursor, Codex, Antigravity & Hermes Agent)
 
 Run LEAN CAT as a zero-dependency, read-only **Model Context Protocol (MCP)** JSON-RPC 2.0 server over dual-framed stdio (auto-detects newline-delimited JSON-RPC and LSP `Content-Length` framing). Coding agents can audit Solana programs, inspect cross-file call graphs, generate offline PoCs, compile `/// @leancat` contracts, and verify Lean 4 proofs (`0 sorryAx`) without writing to target repositories:
 
@@ -318,6 +325,10 @@ Run LEAN CAT as a zero-dependency, read-only **Model Context Protocol (MCP)** JS
 ./leancat mcp --print-config cursor --root /path/to/solana-repo
 ./leancat mcp --print-config codex --root /path/to/solana-repo
 ./leancat mcp --print-config antigravity --root /path/to/solana-repo
+./leancat mcp --print-config hermes --root /path/to/solana-repo
+
+# Export the drop-in Hermes Agent SKILL.md (also bundled at integrations/hermes/SKILL.md)
+./leancat mcp --print-skill hermes > ~/.hermes/skills/leancat/SKILL.md
 
 # Or run the stdio MCP server directly (optionally jailed to a workspace root)
 ./leancat mcp --root /path/to/solana-repo

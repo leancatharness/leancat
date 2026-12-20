@@ -50,6 +50,8 @@ from leancat.html_report import render_html_report
 from leancat.ingest import AuditWorkspace, ingest_target, is_github_url
 from leancat.mcp import (
     SUPPORTED_MCP_CLIENTS,
+    SUPPORTED_MCP_SKILLS,
+    render_hermes_skill,
     render_mcp_client_config,
     serve_mcp_stdio,
 )
@@ -129,8 +131,8 @@ def _render_connect_confirmation(
     masked = info["masked_key"]
     if masked:
         key_desc = masked
-    elif canonical_provider == "ollama":
-        key_desc = "local endpoint"
+    elif canonical_provider in ("ollama", "openai-compat"):
+        key_desc = "local / custom endpoint"
     elif canonical_provider == "codex":
         key_desc = "local CLI"
     else:
@@ -172,7 +174,11 @@ def _render_config(view: View, cfg_view: Dict[str, Any]) -> None:
         else:
             key_part = "not configured"
             tone = "gray"
-        extra = f" · {info['base_url']}" if prov == "ollama" and info.get("base_url") else ""
+        extra = (
+            f" · {info['base_url']}"
+            if prov in ("ollama", "openai-compat", "nous") and info.get("base_url")
+            else ""
+        )
         view.para(f"{label:<18} [{prov:<10}] {key_part} · model {info['model']}{extra}", tone, 4)
 
     view.write()
@@ -282,8 +288,10 @@ def _run_interactive_connect(view: View, initial_provider: Optional[str] = None)
         ("2", "anthropic", "Anthropic Claude", default_model_for("anthropic")),
         ("3", "openai", "OpenAI", default_model_for("openai")),
         ("4", "openrouter", "OpenRouter", default_model_for("openrouter")),
-        ("5", "ollama", "Ollama (Local)", default_model_for("ollama")),
-        ("6", "codex", "Codex CLI", default_model_for("codex")),
+        ("5", "nous", "Nous / Hermes", default_model_for("nous")),
+        ("6", "ollama", "Ollama (Local)", default_model_for("ollama")),
+        ("7", "openai-compat", "OpenAI-Compatible", default_model_for("openai-compat")),
+        ("8", "codex", "Codex CLI", default_model_for("codex")),
     )
     by_choice = {num: name for num, name, _, _ in wizard_providers}
 
@@ -292,8 +300,8 @@ def _run_interactive_connect(view: View, initial_provider: Optional[str] = None)
         view.write()
         view.para("CONNECT BYOK PROVIDER", "blue", 2)
         for num, name, label, def_model in wizard_providers:
-            view.para(f"{num}. {name:<11} {label:<18} (default: {def_model})", "white", 4)
-        chosen_raw = input("\nProvider (1-6 or name, Enter to cancel): ").strip()
+            view.para(f"{num}. {name:<14} {label:<18} (default: {def_model})", "white", 4)
+        chosen_raw = input("\nProvider (1-8 or name/alias, Enter to cancel): ").strip()
         if not chosen_raw:
             view.note("Cancelled.", "gray")
             return
@@ -305,9 +313,9 @@ def _run_interactive_connect(view: View, initial_provider: Optional[str] = None)
 
     api_key: Optional[str] = None
     base_url: Optional[str] = None
-    if canonical == "ollama":
-        entered_url = input(f"Ollama base URL [{DEFAULT_BASE_URLS['ollama']}]: ").strip()
-        base_url = entered_url or DEFAULT_BASE_URLS["ollama"]
+    if canonical in ("ollama", "openai-compat"):
+        entered_url = input(f"{label} base URL [{DEFAULT_BASE_URLS[canonical]}]: ").strip()
+        base_url = entered_url or DEFAULT_BASE_URLS[canonical]
         entered_key = getpass.getpass(f"API key for {label} (optional, hidden; Enter to skip): ").strip()
         api_key = entered_key or None
     elif canonical != "codex":
@@ -1756,7 +1764,7 @@ def _run_connect_command(args: argparse.Namespace) -> int:
     elif canonical != "codex" and sys.stdin.isatty() and sys.stdout.isatty():
         label = PROVIDER_LABELS[canonical]
         existing = bool(get_api_key(canonical))
-        if canonical == "ollama":
+        if canonical in ("ollama", "openai-compat"):
             prompt = f"API key for {label} (optional, hidden; Enter to skip): "
         elif existing:
             prompt = f"API key for {label} (hidden; Enter to keep existing): "
@@ -1764,9 +1772,9 @@ def _run_connect_command(args: argparse.Namespace) -> int:
             prompt = f"API key for {label} (hidden): "
         entered = getpass.getpass(prompt).strip()
         api_key = entered or None
-        if api_key is None and not existing and canonical not in ("codex", "ollama"):
+        if api_key is None and not existing and canonical not in ("codex", "ollama", "openai-compat"):
             raise ValueError(f"API key required for {label} ({canonical})")
-    elif canonical not in ("codex", "ollama"):
+    elif canonical not in ("codex", "ollama", "openai-compat"):
         if not get_api_key(canonical):
             raise ValueError(
                 f"API key required for {PROVIDER_LABELS[canonical]} ({canonical}) in non-interactive mode; "
@@ -1840,6 +1848,14 @@ def _run_mcp_command(args: argparse.Namespace) -> int:
                 f"MCP workspace root does not exist or is not a directory: {args.root}"
             )
         root_path = candidate.resolve(strict=True)
+    if args.print_skill:
+        if args.print_skill == "hermes":
+            sys.stdout.write(render_hermes_skill())
+            sys.stdout.flush()
+            return 0
+        raise ValueError(
+            f"Unsupported MCP skill target {args.print_skill!r}; choose from: {', '.join(SUPPORTED_MCP_SKILLS)}"
+        )
     if args.print_config:
         snippet = render_mcp_client_config(
             args.print_config,
@@ -2824,6 +2840,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "print copy-pasteable MCP client setup config "
             f"({', '.join(SUPPORTED_MCP_CLIENTS)}) and exit"
+        ),
+    )
+    mcp_cmd.add_argument(
+        "--print-skill",
+        choices=SUPPORTED_MCP_SKILLS,
+        default=None,
+        metavar="AGENT",
+        help=(
+            "print drop-in agent SKILL.md integration guide "
+            f"({', '.join(SUPPORTED_MCP_SKILLS)}) and exit"
         ),
     )
 
