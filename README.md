@@ -25,7 +25,7 @@
   <a href="#offline-exploit-poc-generator-leancat-poc--poc">Exploit PoCs</a> &bull;
   <a href="#aeneas-implementation-proofs-leancat-aeneas---verify-impl">Aeneas</a> &bull;
   <a href="#github-action-actionyml--ci-gate-mode-leancat-ci">GitHub Action</a> &bull;
-  <a href="#mcp-server-mode-claude-code-cursor-codex--antigravity">MCP Server</a> &bull;
+  <a href="#mcp-server-mode-claude-code-cursor-codex-antigravity--hermes-agent">MCP Server</a> &bull;
   <a href="#solana-security-benchmark-suite-leancat-bench">Benchmarks</a>
 </p>
 
@@ -51,7 +51,7 @@ flowchart LR
 | **Cross-File Workspace Graph** | Resolves multi-file `mod` / `use` call edges, shared `#[account]` writers/readers, and PDA seed namespaces; propagates verified helper auth guards to eliminate false positives; runs `SOL-042`–`SOL-045`. | `leancat graph` |
 | **Offline Exploit PoCs** | Synthesizes local-sandbox **LiteSVM**, **Anchor**, or **solana-program-test** Rust exploit harnesses with step-by-step attacker setup, concrete `assert!`, safety banner, and symlink-safe export. | `leancat poc` |
 | **Solana Exploit Brain** | 12 historic post-mortem playbooks (`Wormhole`, `Cashio`, `Crema`, `Nirvana`, `Mango`, `Jet`, Token-2022, zero-copy, CU DoS) + 10 post-mortem detectors (`SOL-032`–`SOL-041`) dynamically injected into BYOK prompts. | `leancat exploits` |
-| **BYOK Multi-Model Harness** | Bring your own API key for **Google Gemini**, **Anthropic Claude**, **OpenAI**, **OpenRouter**, **Ollama**, or **Codex CLI** with cross-model **Adversarial Skeptic** pruning & read-only `--agentic` investigation. | `leancat connect` |
+| **BYOK Multi-Model Harness** | OpenClaw-style first-run provider picker for **Anthropic Claude**, **OpenAI**, **Google Gemini**, **Venice AI**, **Nous / Hermes**, **OpenRouter**, **Ollama**, **Abliterated / Local** (`vLLM` / `LM Studio` / `llama.cpp`), or **Codex CLI** with cross-model **Adversarial Skeptic** pruning & read-only `--agentic` investigation. | `leancat connect` |
 | **Inline Rust Contracts & Lean 4** | Zero-overhead `/// @leancat` (`requires` / `ensures` / `invariant` / `total`) doc contracts; `lean -DwarningAsError=true` with `0 sorryAx`; `.verdict.axioms` trust receipts; `--only` per-goal LLM proof repair with frozen-spec locks. | `leancat contracts` · `leancat verify` |
 | **Aeneas Implementation Proofs** | Classifies Aeneas readiness, exports compilable pure-Rust functional cores, drives `charon` + `aeneas`, detects refinement drift, and proves contracts directly on extracted Lean 4 definitions. | `leancat aeneas --verify-impl` |
 | **CI Gate & Benchmarks** | Drop-in GitHub Composite Action (`action.yml`), SARIF upload, PR comments, `.verdict.axioms` CI gating, and a 60-case reproducible Solana benchmark harness with optional live Lean 4 proof rates. | `leancat ci` · `leancat bench` |
@@ -223,7 +223,7 @@ Generate deterministic, offline, local-sandbox Rust exploit test templates for a
 LEAN CAT ships with a curated **Solana Exploit Knowledge Base** (`EXP-WORMHOLE`, `EXP-CASHIO`, `EXP-CREMA`, `EXP-NIRVANA`, `EXP-MANGO`, `EXP-JET-RELOAD`, `EXP-CPI-RETURNDATA`, `EXP-PDA-COLLISION`, `EXP-INTROSPECTION`, `EXP-TOKEN2022`, `EXP-ZEROCOPY`, `EXP-VEC-CU-DOS`). During every Solana audit:
 
 - The retriever scores each playbook against comment/string-masked Rust Program IR (`ir.masked_files`, accounts structs, state structs, instructions, and Cargo manifests) and records matching playbooks in `audit.json`, `REPORT.md`, and `report.html`.
-- When running `--llm` / `--agentic` across any BYOK provider (Gemini, Claude, OpenAI, OpenRouter, Ollama, Codex), matched post-mortem audit checklists are injected into both Specialist Auditor prompts while their `false_positive_guardrails` are injected into the Adversarial Skeptic prompt to suppress false alarms on safe code.
+- When running `--llm` / `--agentic` across any BYOK provider (Anthropic, OpenAI, Gemini, Venice AI, Nous/Hermes, OpenRouter, Ollama, Abliterated/Local, Codex), matched post-mortem audit checklists are injected into both Specialist Auditor prompts while their `false_positive_guardrails` are injected into the Adversarial Skeptic prompt to suppress false alarms on safe code.
 
 ```sh
 # Browse all historic Solana exploit playbooks in the terminal
@@ -382,7 +382,7 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 | Command | Purpose |
 | :--- | :--- |
 | `/connect` · `/config` · `/doctor` | Configure masked BYOK providers/roles (`default`, `skeptic`, `prover`) and inspect Lean 4 / git / Aeneas status |
-| `/mcp [claude\|cursor\|codex\|antigravity]` | Print copy-pasteable MCP server setup config (auto-passing `--root` when a local workspace is open) |
+| `/mcp [claude\|cursor\|codex\|antigravity\|hermes]` | Print copy-pasteable MCP server setup config (auto-passing `--root` when a local workspace is open) |
 | `/open <path\|github-url>` | Ingest and audit any local Solana/Lean repo, `.rs`/`.lean` files, or GitHub URL |
 | `/audit --llm` · `/audit --agentic` | Run multi-pass BYOK specialist audit + cross-model Adversarial Skeptic (+ read-only tool loop) |
 | `/findings` · `/finding LC-001` | Browse findings, root causes, attack scenarios, skeptic notes, and Rust patches |

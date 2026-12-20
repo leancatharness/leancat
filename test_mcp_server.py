@@ -1780,6 +1780,27 @@ class TestMCPCLIPrintConfig(unittest.TestCase):
         bundled = (ROOT / "integrations/hermes/SKILL.md").read_text(encoding="utf-8")
         self.assertEqual(proc.stdout, bundled)
 
+        # --print-config and --print-skill are mutually exclusive
+        conflict = subprocess.run(
+            [
+                sys.executable,
+                str(CLI_SCRIPT),
+                "mcp",
+                "--print-config",
+                "hermes",
+                "--print-skill",
+                "hermes",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(ROOT),
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(conflict.returncode, 2)
+        self.assertEqual(conflict.stdout, "")
+        self.assertIn("not allowed with argument", conflict.stderr)
+
     def test_cli_invalid_root_exits_2_on_stderr_with_empty_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "does-not-exist"

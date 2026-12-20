@@ -380,6 +380,8 @@ pub fn unsafe_raw_write(ptr: *mut u8, val: u8) {
             yaml_text = wf_path.read_text(encoding="utf-8")
             self.assertIn("name:", yaml_text)
             self.assertIn("permissions:", yaml_text)
+            self.assertIn("git+https://github.com/leancatharness/leancat.git", yaml_text)
+            self.assertNotIn("pip install --upgrade .\n", yaml_text)
             self.assertIn("contents: read", yaml_text)
             self.assertIn("security-events: write", yaml_text)
             self.assertIn("upload-sarif", yaml_text)

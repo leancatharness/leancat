@@ -1153,6 +1153,16 @@ class CrossModelAuditAndCliIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(_extract_json_object(raw_reasoning), {"ok": True, "findings": ["SOL-001"]})
 
+        # Prose containing Rust braces before AND after JSON must not break extraction
+        rust_braces_prose = (
+            "In Rust `struct Vault { owner: Pubkey }` check:\n"
+            '{"ok": true, "rule": "SOL-003"}\n'
+            "Note: guard `fn withdraw() { return Ok(()); }`."
+        )
+        self.assertEqual(
+            _extract_json_object(rust_braces_prose), {"ok": True, "rule": "SOL-003"}
+        )
+
         # 4. OpenAI-compatible HTTP 400 fallback drops strict response_format and succeeds on retry
         posted_payloads = []
 
@@ -1262,6 +1272,10 @@ class CrossModelAuditAndCliIntegrationTests(unittest.TestCase):
             "TERM": "xterm-256color",
             "NO_COLOR": "1",
         }
+        def _attach_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "leancat_cli.py"), "console"],
             cwd=str(ROOT),
@@ -1269,6 +1283,7 @@ class CrossModelAuditAndCliIntegrationTests(unittest.TestCase):
             stdout=slave,
             stderr=slave,
             env=env,
+            preexec_fn=_attach_ctty,
         )
         os.close(slave)
 
@@ -1300,17 +1315,125 @@ class CrossModelAuditAndCliIntegrationTests(unittest.TestCase):
             self.assertIn("Abliterated / Local", launch_out)
             self.assertIn("Offline Mode", launch_out)
 
-            # Choose 0 (Offline Mode) directly at the first prompt
+            # Cancel selecting 4 (Venice) with empty API key -> picker stays active, 0 works next!
+            os.write(master, b"4\n")
+            read_until(b"API key for Venice AI")
+            os.write(master, b"\n")
+            cancel_out = read_until("leancat › ".encode("utf-8")).decode("utf-8", errors="replace")
+            self.assertIn("cancelled", cancel_out.lower())
+            self.assertIn("Pick another provider", cancel_out)
+
+            # Choose 0 (Offline Mode) directly at the prompt after cancelling
             os.write(master, b"0\n")
             offline_out = read_until("leancat › ".encode("utf-8")).decode("utf-8", errors="replace")
             self.assertIn("Offline mode active", offline_out)
 
             os.write(master, b"/quit\n")
+            quit_deadline = time.monotonic() + 5.0
+            while proc.poll() is None and time.monotonic() < quit_deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    try:
+                        if not os.read(master, 65536):
+                            break
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
             self.assertEqual(proc.wait(5), 0)
         finally:
             os.close(master)
             if proc.poll() is None:
                 proc.kill()
+
+        # Regression: launching with an env API key only (no saved config) must NOT crash with NameError
+        master2, slave2 = pty.openpty()
+        fcntl.ioctl(slave2, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 96, 0, 0))
+        env2 = {
+            **self.clean_env,
+            "TERM": "xterm-256color",
+            "NO_COLOR": "1",
+            "VENICE_API_KEY": "vn-env-only-regression-9999",
+        }
+        proc2 = subprocess.Popen(
+            [sys.executable, str(ROOT / "leancat_cli.py"), "console"],
+            cwd=str(ROOT),
+            stdin=slave2,
+            stdout=slave2,
+            stderr=slave2,
+            env=env2,
+        )
+        os.close(slave2)
+        try:
+            buf2 = b""
+            deadline2 = time.monotonic() + 10.0
+            marker2 = "leancat › ".encode("utf-8")
+            while marker2 not in buf2 and time.monotonic() < deadline2:
+                if select.select([master2], [], [], 0.2)[0]:
+                    try:
+                        chunk = os.read(master2, 65536)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not chunk:
+                        break
+                    buf2 += chunk
+            out2 = buf2.decode("utf-8", errors="replace")
+            self.assertIn("leancat › ", out2, out2)
+            self.assertIn("Connected: Venice AI (venice-uncensored)", out2)
+            self.assertNotIn("vn-env-only-regression-9999", out2)
+            os.write(master2, b"/quit\n")
+            self.assertEqual(proc2.wait(5), 0)
+        finally:
+            os.close(master2)
+            if proc2.poll() is None:
+                proc2.kill()
+
+        # Regression: `leancat console --open "/path/with spaces"` must not split spaces
+        with tempfile.TemporaryDirectory() as space_tmp:
+            spaced_dir = Path(space_tmp) / "my solana workspace"
+            src_dir = spaced_dir / "src"
+            src_dir.mkdir(parents=True)
+            (src_dir / "lib.rs").write_text(
+                "use anchor_lang::prelude::*;\n"
+                "#[program]\npub mod p {\n  use super::*;\n"
+                "  pub fn noop(_ctx: Context<Noop>) -> Result<()> { Ok(()) }\n}\n"
+                "#[derive(Accounts)]\npub struct Noop<'info> { pub user: Signer<'info> }\n",
+                encoding="utf-8",
+            )
+            master3, slave3 = pty.openpty()
+            fcntl.ioctl(slave3, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 96, 0, 0))
+            proc3 = subprocess.Popen(
+                [sys.executable, str(ROOT / "leancat_cli.py"), "console", "--open", str(spaced_dir)],
+                cwd=str(ROOT),
+                stdin=slave3,
+                stdout=slave3,
+                stderr=slave3,
+                env=env,
+            )
+            os.close(slave3)
+            try:
+                buf3 = b""
+                deadline3 = time.monotonic() + 10.0
+                marker3 = "leancat/my solana workspace › ".encode("utf-8")
+                while marker3 not in buf3 and time.monotonic() < deadline3:
+                    if select.select([master3], [], [], 0.2)[0]:
+                        try:
+                            chunk = os.read(master3, 65536)
+                        except OSError as exc:
+                            if exc.errno == errno.EIO:
+                                break
+                            raise
+                        if not chunk:
+                            break
+                        buf3 += chunk
+                self.assertIn(marker3, buf3, buf3.decode("utf-8", errors="replace"))
+                os.write(master3, b"/quit\n")
+                self.assertEqual(proc3.wait(5), 0)
+            finally:
+                os.close(master3)
+                if proc3.poll() is None:
+                    proc3.kill()
 
 
 if __name__ == "__main__":

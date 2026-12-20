@@ -105,8 +105,8 @@ ensure_path_hint() {
 if command -v uv >/dev/null 2>&1; then
   printf 'Installing LEAN CAT with uv tool...\n'
   if [ "$PREFIX_EXPLICIT" -eq 1 ]; then
-    mkdir -p "$BIN_DIR"
-    UV_TOOL_BIN_DIR="$BIN_DIR" uv tool install --force "$SOURCE_SPEC"
+    mkdir -p "$BIN_DIR" "$PREFIX/share/leancat/uv-tools"
+    UV_TOOL_DIR="$PREFIX/share/leancat/uv-tools" UV_TOOL_BIN_DIR="$BIN_DIR" uv tool install --force "$SOURCE_SPEC"
     ensure_path_hint "$BIN_DIR"
   else
     uv tool install --force "$SOURCE_SPEC"

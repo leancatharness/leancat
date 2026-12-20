@@ -62,7 +62,7 @@ from leancat.propose import (
     make_fv_approval,
     verify_fv_approval,
 )
-from leancat.providers import call_structured_llm, codex_executable
+from leancat.providers import call_structured_llm, codex_executable, detect_provider
 from leancat.reports import (
     render_markdown_report,
     render_sarif_report,
@@ -314,7 +314,7 @@ def _resolve_onboarding_selection(raw_line: str) -> Optional[str]:
     return None
 
 
-def _run_interactive_connect(view: View, initial_provider: Optional[str] = None) -> None:
+def _run_interactive_connect(view: View, initial_provider: Optional[str] = None) -> bool:
     wizard_providers = tuple(row for row in _onboarding_provider_menu() if row[0] != "0")
     by_choice = {num: name for num, name, _, _ in wizard_providers}
 
@@ -324,7 +324,7 @@ def _run_interactive_connect(view: View, initial_provider: Optional[str] = None)
         chosen_raw = input("\nChoose provider (1-9, name/alias, or 0/Enter to cancel): ").strip()
         if not chosen_raw or chosen_raw.lower() in ("0", "offline", "skip"):
             view.note("Cancelled.", "gray")
-            return
+            return False
 
     chosen_key = by_choice.get(chosen_raw, chosen_raw)
     canonical = normalize_provider(chosen_key)
@@ -350,13 +350,13 @@ def _run_interactive_connect(view: View, initial_provider: Optional[str] = None)
             api_key = entered_key
         elif not existing:
             view.note("No API key entered; cancelled.", "amber")
-            return
+            return False
 
     def_model = default_model_for(canonical)
     entered_model = input(f"Model [{def_model}]: ").strip() or None
-    entered_role = input("Role (default / skeptic / prover) [default]: ").strip().lower() or "default"
+    entered_role = input("Role (default / auditor / skeptic / prover) [default]: ").strip().lower() or "default"
     if entered_role not in CONNECT_ROLE_CHOICES:
-        raise ValueError(f"unknown role {entered_role!r}; choose from: default, skeptic, prover")
+        raise ValueError(f"unknown role {entered_role!r}; choose from: default, auditor, skeptic, prover")
 
     cfg_view = set_provider_config(
         canonical,
@@ -366,6 +366,7 @@ def _run_interactive_connect(view: View, initial_provider: Optional[str] = None)
         role=entered_role,
     )
     _render_connect_confirmation(view, canonical, entered_role, cfg_view)
+    return True
 
 
 def _parse_console_audit_flags(arg: str) -> Dict[str, Any]:
@@ -1074,9 +1075,10 @@ def console(
         "?": "help",
     }
 
-    def open_solana_target(target_arg: str) -> None:
+    def open_solana_target(target_arg: str, *, split_args: bool = True) -> None:
         nonlocal mode, workspace, audit_report, fv_proposal, fv_approval, fv_result
-        tokens = [str(Path(t).expanduser()) if not is_github_url(t) else t for t in shlex.split(target_arg)]
+        raw_tokens = shlex.split(target_arg) if split_args else [target_arg]
+        tokens = [str(Path(t).expanduser()) if not is_github_url(t) else t for t in raw_tokens]
         new_ws = ingest_target(tokens)
         try:
             new_report, new_ir = run_security_audit(new_ws, allow_model_input=False)
@@ -1200,7 +1202,7 @@ def console(
     view.launch(subtitle=subtitle)
     awaiting_provider_choice = False
     if initial_target:
-        open_solana_target(initial_target)
+        open_solana_target(initial_target, split_args=False)
         if audit_report and fv_proposal:
             render_terminal_audit(view, audit_report)
             render_terminal_proposal(view, fv_proposal)
@@ -1275,12 +1277,18 @@ def console(
                         view.note("Run /connect anytime to add an LLM provider.", "gray")
                         continue
                     if picked is not None:
-                        _run_interactive_connect(view, initial_provider=picked)
-                        awaiting_provider_choice = False
-                        view.note(
-                            "Ready. Paste a GitHub repo URL, local folder, or Rust/Lean file(s) to start auditing.",
-                            "gray",
-                        )
+                        saved = _run_interactive_connect(view, initial_provider=picked)
+                        if saved:
+                            awaiting_provider_choice = False
+                            view.note(
+                                "Ready. Paste a GitHub repo URL, local folder, or Rust/Lean file(s) to start auditing.",
+                                "gray",
+                            )
+                        else:
+                            view.note(
+                                "Pick another provider (1-9, name, or 0 for offline) — or paste a GitHub URL / path.",
+                                "gray",
+                            )
                         continue
                 awaiting_provider_choice = False
                 if _looks_like_direct_target(raw_line):
@@ -2458,7 +2466,7 @@ def build_parser() -> argparse.ArgumentParser:
     # BYOK harness configuration & diagnostics
     connect_cmd = commands.add_parser(
         "connect",
-        help="securely connect a BYOK LLM provider (Google Gemini, Anthropic, OpenAI, OpenRouter, Ollama, Codex)",
+        help="securely connect a BYOK LLM provider (Anthropic, OpenAI, Google Gemini, Venice AI, Nous/Hermes, OpenRouter, Ollama, Abliterated/Local, Codex)",
     )
     connect_cmd.add_argument(
         "--provider",
@@ -2894,7 +2902,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow remote GitHub URL targets in MCP mode (disabled by default)",
     )
-    mcp_cmd.add_argument(
+    mcp_print_group = mcp_cmd.add_mutually_exclusive_group()
+    mcp_print_group.add_argument(
         "--print-config",
         choices=SUPPORTED_MCP_CLIENTS,
         default=None,
@@ -2904,7 +2913,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"({', '.join(SUPPORTED_MCP_CLIENTS)}) and exit"
         ),
     )
-    mcp_cmd.add_argument(
+    mcp_print_group.add_argument(
         "--print-skill",
         choices=SUPPORTED_MCP_SKILLS,
         default=None,

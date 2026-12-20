@@ -244,12 +244,7 @@ def _extract_json_object(text: Any) -> Dict[str, Any]:
     for match in _FENCED_JSON_RE.finditer(cleaned):
         candidates.append(match.group(1).strip())
 
-    # Fallback: extract first balanced JSON object when models include brief prose
-    first_brace = cleaned.find("{")
-    last_brace = cleaned.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        candidates.append(cleaned[first_brace : last_brace + 1])
-
+    saw_non_dict_json = False
     for candidate in candidates:
         if not candidate:
             continue
@@ -259,8 +254,27 @@ def _extract_json_object(text: Any) -> Dict[str, Any]:
             continue
         if isinstance(parsed, dict):
             return parsed
-        raise ValueError("provider structured response must be a JSON object")
+        saw_non_dict_json = True
 
+    # Fallback: scan balanced JSON objects via JSONDecoder.raw_decode so prose mentioning
+    # Rust/Lean braces (e.g. `struct Foo { x: u64 }`) does not break JSON extraction.
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        brace_idx = cleaned.find("{", pos)
+        if brace_idx == -1:
+            break
+        try:
+            parsed, _end = decoder.raw_decode(cleaned, brace_idx)
+        except json.JSONDecodeError:
+            pos = brace_idx + 1
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+        pos = brace_idx + 1
+
+    if saw_non_dict_json:
+        raise ValueError("provider structured response must be a JSON object")
     raise ValueError("provider returned invalid structured JSON")
 
 

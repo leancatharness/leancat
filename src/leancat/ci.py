@@ -357,7 +357,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install LEAN CAT
-        run: python3 -m pip install --upgrade .
+        run: python3 -m pip install --upgrade "git+https://github.com/leancatharness/leancat.git"
 
       - name: Run LEAN CAT CI Gate
         id: leancat
