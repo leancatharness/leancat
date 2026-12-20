@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.jpg" alt="LEAN CAT — Solana Rust Security Audit &amp; Lean 4 Formal Verification Harness" width="100%" />
+  <img src="assets/banner.jpg" alt="LEAN CAT — Solana Rust, Rootbit, Rattle &amp; Lean 4 Security Audit &amp; Formal Verification Harness" width="100%" />
 </p>
 
 <h1 align="center">LEAN CAT</h1>
@@ -24,6 +24,8 @@
   <a href="#cross-file-workspace-graph-leancat-graph--graph">Workspace Graph</a> &bull;
   <a href="#offline-exploit-poc-generator-leancat-poc--poc">Exploit PoCs</a> &bull;
   <a href="#aeneas-implementation-proofs-leancat-aeneas---verify-impl">Aeneas</a> &bull;
+  <a href="#rootbit-root-solana-dsl--lean-4-verification">Rootbit</a> &bull;
+  <a href="#rattle-rt-solana-support--cross-language-equivalence-leancat-equiv">Rattle &amp; Equiv</a> &bull;
   <a href="#github-action-actionyml--ci-gate-mode-leancat-ci">GitHub Action</a> &bull;
   <a href="#mcp-server-mode-claude-code-cursor-codex-antigravity--hermes-agent">MCP Server</a> &bull;
   <a href="#solana-security-benchmark-suite-leancat-bench">Benchmarks</a>
@@ -318,7 +320,7 @@ Run LEAN CAT as a zero-dependency, read-only **Model Context Protocol (MCP)** JS
   - `leancat_aeneas` — Charon + Aeneas readiness, functional-core refactor hints, and optional `verify_impl` implementation proofs (`leancat.aeneas.v1`; LLM context-budget bounds via `summary_only`, `max_functions`, `status_filter`, and `file` filter).
   - `leancat_exploits` — Search or list the 12 historic Solana exploit playbooks (plus Rootbit & Rattle exploit patterns when queried; `leancat.exploits.v1`).
   - `leancat_doctor` — LEAN CAT version, Lean 4 / Aeneas / Rootbit / Rattle toolchain status, and strictly masked BYOK configuration (never exposes raw API keys).
-- **12 Exploit Resources & 2 Workflow Prompts**: Exposes every historic Solana post-mortem playbook as `leancat://exploits/<playbook_id>` (e.g., `leancat://exploits/EXP-WORMHOLE`) plus guided `solana-audit-workflow` and `solana-pr-security-review` prompts.
+- **Exploit Resources & 2 Workflow Prompts**: Lists the 12 historic Solana post-mortem playbooks as `leancat://exploits/<playbook_id>` (e.g., `leancat://exploits/EXP-WORMHOLE`), supports direct `resources/read` for Rootbit (`EXP-RB-001`–`EXP-RB-008`) and Rattle (`EXP-RAT-001`–`EXP-RAT-008`) playbooks, and exposes guided `solana-audit-workflow` and `solana-pr-security-review` prompts.
 - **Workspace Jail & Safe Defaults**: Pass `--root <dir>` to confine all local file access (blocking `../` traversal, symlink escapes, and ancestor `Cargo.toml` reads outside the jail). Remote GitHub URLs are disabled by default unless `--allow-remote` is explicitly passed.
 
 ```sh
@@ -423,7 +425,7 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 
 | Command | Purpose |
 | :--- | :--- |
-| `/connect` · `/config` · `/doctor` | Configure masked BYOK providers/roles (`default`, `skeptic`, `prover`) and inspect Lean 4 / git / Aeneas status |
+| `/connect` · `/config` · `/doctor` | Configure masked BYOK providers/roles (`default`, `skeptic`, `prover`) and inspect Lean 4 / git / Aeneas / Rootbit / Rattle status |
 | `/mcp [claude\|cursor\|codex\|antigravity\|hermes]` | Print copy-pasteable MCP server setup config (auto-passing `--root` when a local workspace is open) |
 | `/open <path\|github-url>` | Ingest and audit any local Solana/Rootbit/Rattle/Lean repo, `.rs`/`.root`/`.rt`/`.lean` files, or GitHub URL |
 | `/audit --llm` · `/audit --agentic` | Run multi-pass BYOK specialist audit + cross-model Adversarial Skeptic (+ read-only tool loop) |
@@ -436,7 +438,7 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 | `/aeneas [--verify-impl]` | Inspect Aeneas readiness, refactor hints, or verify contracts against extracted Lean 4 |
 | `/bench [--suite <name>]` | Run the Solana security & Lean 4 benchmark suite |
 | `/propose` · `/toggle FV-001` | Review and toggle proposed Lean 4 verification targets |
-| `/approve` · `/prove [--only <prefix>] [--repair]` | SHA-256 approve the exact proposal and run Lean 4 verification / per-goal proof repair |
+| `/approve` · `/prove` · `/verify [--only <prefix>] [--repair]` | SHA-256 approve the exact proposal and run Lean 4 verification / per-goal proof repair |
 | `/verdict [out_path]` | Print or symlink-safely export the `.verdict.axioms` trust receipt |
 | `/export report.html` | Save an HTML5, Markdown, SARIF 2.1.0, or JSON dossier |
 | `/case cedar\|marble\|quartz\|slate` | Built-in synthetic formal-methods demos (`/evidence 1`, `/help`, `/quit`) |
@@ -530,8 +532,8 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 - `RB-004` Missing PDA derivation, vault authority, or mint binding on token/CPI flows (`verify_in_lean`)
 - `RB-005` Unguarded Token-2022 (`token2022`/`mint2022`) transfer missing `has_extension(...)` fee/hook check (`verify_in_lean`)
 - `RB-006` Stale, negative, or unvalidated `clockvar` / oracle feed price acceptance (`verify_in_lean`)
-- `RB-007` Division-to-zero truncation, reserved error code (`< 16`), or missing formal contracts (`verify_in_lean`)
-- `RB-008` `Rootbit.lock` vendor package SHA-256 integrity mismatch
+- `RB-007` Division-to-zero truncation, out-of-range error code (`< 16` or `> 2147483647`), invalid `type` range bounds, or missing formal contracts (`verify_in_lean`)
+- `RB-008` `Rootbit.lock` package-key traversal or vendor SHA-256 integrity mismatch
 
 </details>
 
@@ -571,12 +573,12 @@ python3 scripts/test-console.py
 ./scripts/check-demo.sh queue
 ```
 
-The paired benchmark in `evals/solana/` verifies both recall on vulnerable Anchor/DeFi/Native/Pinocchio/multi-file programs (`*-vuln`) and zero false positives on their fixed counterparts (`*-fixed` / `*-safe`), plus live Lean 4 proof, counterexample, Aeneas implementation proof, and proof-repair checks.
+The paired 84-case benchmark in `evals/solana/` (plus **189** unit and integration tests) verifies both recall on vulnerable Anchor/DeFi/Native/Pinocchio/multi-file/Rootbit/Rattle programs (`*-vuln`) and zero false positives on their fixed counterparts (`*-fixed` / `*-safe`), plus live Lean 4 contract proofs, exploit counterexamples, cross-language equivalence (`leancat equiv`), Aeneas implementation proofs, and per-goal proof repair.
 
 ## Scope & Epistemic Boundaries
 
-LEAN CAT strictly separates **static/LLM security audits**, **abstract Lean 4 state-model proofs**, and **compiler-extracted Rust proofs**:
+LEAN CAT strictly separates **static/LLM security audits**, **abstract Lean 4 state-model proofs**, **direct DSL-to-Lean translations**, and **compiler-extracted Rust proofs**:
 
 - Security audits never claim formal correctness or deployment certification.
-- Lean 4 checks forbid `sorryAx`, custom `axiom`, `unsafe`, and `implemented_by`, verify frozen theorem statements byte-for-byte during `--repair`, and explicitly distinguish `implementation_link: "abstract_model_synthesized_from_ir"` from compiler-extracted Aeneas implementation proofs (`implementation_link: "aeneas_extracted_rust_implementation"` / `"aeneas_llbc_extracted_rust"`).
+- Lean 4 checks forbid `sorryAx`, custom `axiom`, `unsafe`, `implemented_by`, `native_decide`, raw/interpolated string escapes (`r#"..."#`, `s!"..."`), and `set_option linter.*` overrides, verify frozen theorem statements byte-for-byte during `--repair`, and explicitly distinguish `implementation_link: "abstract_model_synthesized_from_ir"` and `"rattle_direct_lean_translation"` (with `[EXTERNAL_TRUST_BOUNDARY]` tags for unverified MIR → sBPF lowering and `extern sol::*` syscalls) from compiler-extracted Aeneas implementation proofs (`implementation_link: "aeneas_extracted_rust_implementation"` / `"aeneas_llbc_extracted_rust"`).
 - Built-in synthetic demos (`cedar`, `marble`, `quartz`, `slate`) and fixture commands (`inputs`/`plan`/`inspect`/`approve`/`check-approval`/`prove-fixture`) remain fully supported (`plan` always requires explicit `--allow-model-input`).
