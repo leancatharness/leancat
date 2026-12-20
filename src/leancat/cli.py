@@ -1830,19 +1830,25 @@ def _run_doctor_command(args: argparse.Namespace) -> int:
 
 
 def _run_mcp_command(args: argparse.Namespace) -> int:
-    if args.print_config:
-        snippet = render_mcp_client_config(args.print_config, root=args.root)
-        sys.stdout.write(snippet)
-        sys.stdout.flush()
-        return 0
     root_path: Optional[Path] = None
     if args.root is not None:
+        if not str(args.root).strip():
+            raise ValueError("MCP workspace root must not be empty.")
         candidate = Path(args.root).expanduser()
         if not candidate.exists() or not candidate.is_dir():
             raise ValueError(
                 f"MCP workspace root does not exist or is not a directory: {args.root}"
             )
         root_path = candidate.resolve(strict=True)
+    if args.print_config:
+        snippet = render_mcp_client_config(
+            args.print_config,
+            root=root_path,
+            allow_remote=bool(args.allow_remote),
+        )
+        sys.stdout.write(snippet)
+        sys.stdout.flush()
+        return 0
     try:
         return serve_mcp_stdio(root=root_path, allow_remote=bool(args.allow_remote))
     except KeyboardInterrupt:
@@ -2801,7 +2807,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mcp_cmd.add_argument(
         "--root",
-        type=Path,
         default=None,
         metavar="DIR",
         help="optional workspace directory jail restricting all local file access in MCP mode",

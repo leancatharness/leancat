@@ -17,10 +17,15 @@
 - Adversarial security & robustness tests:
   - --root workspace jail blocks ../ traversal & symlink escapes on leancat_audit and leancat_aeneas
   - Remote GitHub URLs blocked by default when --allow-remote is unset
-  - Malformed JSON (-32700) recovery, unknown method (-32601), unknown tool (isError: True)
+  - Malformed JSON (-32700) recovery, unknown method (-32601), unknown tool (-32602),
+    non-object arguments (-32602), unknown resource URI (-32002)
+  - JSON `null` survival in both NDJSON and LSP Content-Length, malformed LSP header body drain
+    and framing lock, JSON-RPC 2.0 batch arrays, strict `id` & notification validation
+  - Context-budget bounding (`leancat_graph`, `leancat_aeneas`, `leancat_poc`), range limits,
+    empty-list rejections, `--allow-remote` `openWorldHint`, ancestor `Cargo.toml` jail boundary
   - Oversized Content-Length and oversized NDJSON payloads rejected cleanly without OOM
 - CLI `leancat mcp --print-config` for all 5 clients (claude, cursor, codex, antigravity, generic)
-  with and without --root, plus invalid --root error handling (exit 2, empty stdout)
+  with and without --root and --allow-remote, plus empty/invalid --root error handling (exit 2)
 """
 from __future__ import annotations
 
@@ -47,6 +52,7 @@ from leancat.mcp import (  # noqa: E402
     JSONRPC_PARSE_ERROR,
     MAX_MCP_MESSAGE_BYTES,
     MCP_PROTOCOL_VERSIONS,
+    MCP_RESOURCE_NOT_FOUND,
     SUPPORTED_MCP_CLIENTS,
     MCPFramingError,
     MCPServer,
@@ -77,31 +83,36 @@ EXPECTED_TOOL_NAMES = (
 )
 
 
-def _encode_ndjson(payload: Dict[str, Any]) -> bytes:
+def _encode_ndjson(payload: Any) -> bytes:
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def _encode_content_length(payload: Dict[str, Any]) -> bytes:
+def _encode_content_length(payload: Any) -> bytes:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
 
-def _parse_ndjson_stream(raw: bytes) -> List[Dict[str, Any]]:
+def _parse_ndjson_stream(raw: bytes, *, allow_batch: bool = False) -> List[Any]:
     """Strictly parse NDJSON stdout, failing if any non-JSON stray output is present."""
-    messages: List[Dict[str, Any]] = []
+    messages: List[Any] = []
     for line in raw.splitlines():
         if not line:
             raise AssertionError("Unexpected empty line in NDJSON MCP stdout")
         decoded = json.loads(line.decode("utf-8"))
-        if not isinstance(decoded, dict):
+        if allow_batch:
+            if not isinstance(decoded, (dict, list)):
+                raise AssertionError(
+                    f"Expected JSON object or batch array frame, got {type(decoded).__name__}"
+                )
+        elif not isinstance(decoded, dict):
             raise AssertionError(f"Expected JSON object frame, got {type(decoded).__name__}")
         messages.append(decoded)
     return messages
 
 
-def _parse_content_length_stream(raw: bytes) -> List[Dict[str, Any]]:
+def _parse_content_length_stream(raw: bytes, *, allow_batch: bool = False) -> List[Any]:
     """Strictly parse LSP Content-Length frames, verifying zero stray bytes on stdout."""
-    messages: List[Dict[str, Any]] = []
+    messages: List[Any] = []
     pos = 0
     total = len(raw)
     while pos < total:
@@ -128,7 +139,12 @@ def _parse_content_length_stream(raw: bytes) -> List[Dict[str, Any]]:
             )
         body = raw[body_start:body_end]
         decoded = json.loads(body.decode("utf-8"))
-        if not isinstance(decoded, dict):
+        if allow_batch:
+            if not isinstance(decoded, (dict, list)):
+                raise AssertionError(
+                    f"Expected JSON object or batch array frame, got {type(decoded).__name__}"
+                )
+        elif not isinstance(decoded, dict):
             raise AssertionError(f"Expected JSON object frame, got {type(decoded).__name__}")
         messages.append(decoded)
         pos = body_end
@@ -449,11 +465,22 @@ class TestMCPAllEightToolsLive(unittest.TestCase):
         self.assertNotIn("error", resp)
         result = resp["result"]
         self.assertIs(result["isError"], False)
+        self.assertNotIn(
+            "structuredContent",
+            result,
+            "Tool results must not duplicate payload in structuredContent",
+        )
         self.assertEqual(len(result["content"]), 1)
         self.assertEqual(result["content"][0]["type"], "text")
-        parsed_text = json.loads(result["content"][0]["text"])
-        self.assertEqual(parsed_text, result["structuredContent"])
-        return result["structuredContent"]
+        raw_text = result["content"][0]["text"]
+        parsed_text = json.loads(raw_text)
+        self.assertIsInstance(parsed_text, dict)
+        self.assertEqual(
+            raw_text,
+            json.dumps(parsed_text, separators=(",", ":"), ensure_ascii=False),
+            "Tool result text must be compact JSON",
+        )
+        return parsed_text
 
     def test_tool_1_leancat_audit_vuln_and_clean(self) -> None:
         # Vulnerable target: vault-aliasing-vuln should find SOL-004 and SOL-008
@@ -711,6 +738,253 @@ class TestMCPAllEightToolsLive(unittest.TestCase):
             self.assertTrue(providers.get("openai", {}).get("configured"))
             self.assertTrue(providers.get("anthropic", {}).get("configured"))
 
+    def test_context_budget_bounding_graph_aeneas_and_poc(self) -> None:
+        # 1. leancat_graph: default total_counts/truncated, summary_only, max_items, file filter, reject max_items=501
+        graph_full_resp = _call_tool_inprocess(
+            self.server,
+            "leancat_graph",
+            {"path": str(MULTIFILE_WRITE_ASYM_VULN)},
+            msg_id=90,
+        )
+        graph_full = self._assert_tool_ok(graph_full_resp)
+        graph_keys = (
+            "modules",
+            "helper_functions",
+            "cross_file_edges",
+            "shared_state_accounts",
+            "pda_namespaces",
+        )
+        self.assertEqual(set(graph_full["total_counts"].keys()), set(graph_keys))
+        self.assertEqual(set(graph_full["truncated"].keys()), set(graph_keys))
+        self.assertGreaterEqual(graph_full["total_counts"]["modules"], 2)
+
+        graph_sum_resp = _call_tool_inprocess(
+            self.server,
+            "leancat_graph",
+            {"path": str(MULTIFILE_WRITE_ASYM_VULN), "summary_only": True},
+            msg_id=91,
+        )
+        graph_sum = self._assert_tool_ok(graph_sum_resp)
+        for key in graph_keys:
+            self.assertEqual(graph_sum[key], [])
+            self.assertEqual(graph_sum["total_counts"][key], graph_full["total_counts"][key])
+            self.assertEqual(
+                graph_sum["truncated"][key], graph_sum["total_counts"][key] > 0
+            )
+        self.assertLess(
+            len(graph_sum_resp["result"]["content"][0]["text"]),
+            len(graph_full_resp["result"]["content"][0]["text"]),
+        )
+
+        graph_capped_resp = _call_tool_inprocess(
+            self.server,
+            "leancat_graph",
+            {"path": str(MULTIFILE_WRITE_ASYM_VULN), "max_items": 1},
+            msg_id=92,
+        )
+        graph_capped = self._assert_tool_ok(graph_capped_resp)
+        for key in graph_keys:
+            self.assertLessEqual(len(graph_capped[key]), 1)
+        self.assertEqual(len(graph_capped["modules"]), 1)
+        self.assertTrue(graph_capped["truncated"]["modules"])
+
+        first_mod_file = graph_full["modules"][0]["file"]
+        graph_file_resp = _call_tool_inprocess(
+            self.server,
+            "leancat_graph",
+            {"path": str(MULTIFILE_WRITE_ASYM_VULN), "file": first_mod_file},
+            msg_id=93,
+        )
+        graph_file = self._assert_tool_ok(graph_file_resp)
+        self.assertGreaterEqual(graph_file["total_counts"]["modules"], 1)
+        self.assertLess(
+            graph_file["total_counts"]["modules"],
+            graph_full["total_counts"]["modules"],
+        )
+        for mod in graph_file["modules"]:
+            self.assertIn(first_mod_file, mod["file"])
+
+        graph_nomatch = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_graph",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN), "file": "no_such_file_xyz.rs"},
+                msg_id=94,
+            )
+        )
+        for key in graph_keys:
+            self.assertEqual(graph_nomatch[key], [])
+            self.assertEqual(graph_nomatch["total_counts"][key], 0)
+            self.assertFalse(graph_nomatch["truncated"][key])
+
+        for bad_max in (0, 501):
+            bad_graph = _call_tool_inprocess(
+                self.server,
+                "leancat_graph",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN), "max_items": bad_max},
+                msg_id=95,
+            )
+            self.assertIs(bad_graph["result"]["isError"], True)
+            self.assertIn("max_items", bad_graph["result"]["content"][0]["text"])
+
+        # 2. leancat_aeneas: summary_only, max_functions, status_filter, file, functions_truncated, reject 501
+        aeneas_full = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_aeneas",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN)},
+                msg_id=96,
+            )
+        )
+        r_full = aeneas_full["readiness"]
+        self.assertGreater(r_full["total_functions"], 1)
+        self.assertEqual(r_full["status_filter"], "all")
+        self.assertEqual(
+            r_full["functions_returned"],
+            len(r_full["ready_functions"])
+            + len(r_full["refactor_candidates"])
+            + len(r_full["incompatible_functions"]),
+        )
+        self.assertFalse(r_full["functions_truncated"])
+
+        aeneas_sum = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_aeneas",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN), "summary_only": True},
+                msg_id=97,
+            )
+        )
+        r_sum = aeneas_sum["readiness"]
+        self.assertEqual(r_sum["ready_functions"], [])
+        self.assertEqual(r_sum["refactor_candidates"], [])
+        self.assertEqual(r_sum["incompatible_functions"], [])
+        self.assertEqual(r_sum["functions_returned"], 0)
+        self.assertEqual(r_sum["total_functions"], r_full["total_functions"])
+        self.assertTrue(r_sum["functions_truncated"])
+
+        aeneas_cap = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_aeneas",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN), "max_functions": 1},
+                msg_id=98,
+            )
+        )
+        r_cap = aeneas_cap["readiness"]
+        self.assertEqual(r_cap["functions_returned"], 1)
+        self.assertTrue(r_cap["functions_truncated"])
+
+        for status_val, keep_key, empty_keys in (
+            ("ready", "ready_functions", ("refactor_candidates", "incompatible_functions")),
+            ("refactorable", "refactor_candidates", ("ready_functions", "incompatible_functions")),
+            ("incompatible", "incompatible_functions", ("ready_functions", "refactor_candidates")),
+        ):
+            filtered_aeneas = self._assert_tool_ok(
+                _call_tool_inprocess(
+                    self.server,
+                    "leancat_aeneas",
+                    {"path": str(MULTIFILE_WRITE_ASYM_VULN), "status_filter": status_val},
+                    msg_id=99,
+                )
+            )
+            r_filt = filtered_aeneas["readiness"]
+            self.assertEqual(r_filt["status_filter"], status_val)
+            for ek in empty_keys:
+                self.assertEqual(r_filt[ek], [])
+            self.assertEqual(r_filt["functions_returned"], len(r_filt[keep_key]))
+
+        all_fns = (
+            r_full["ready_functions"]
+            + r_full["refactor_candidates"]
+            + r_full["incompatible_functions"]
+        )
+        self.assertTrue(all_fns)
+        sample_fn_file = all_fns[0]["file"]
+        aeneas_file = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_aeneas",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN), "file": sample_fn_file},
+                msg_id=100,
+            )
+        )
+        r_file = aeneas_file["readiness"]
+        returned_fns = (
+            r_file["ready_functions"]
+            + r_file["refactor_candidates"]
+            + r_file["incompatible_functions"]
+        )
+        self.assertGreaterEqual(len(returned_fns), 1)
+        for fn in returned_fns:
+            self.assertIn(sample_fn_file, fn["file"])
+
+        aeneas_nomatch = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_aeneas",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN), "file": "no_such_file_xyz.rs"},
+                msg_id=101,
+            )
+        )
+        self.assertEqual(aeneas_nomatch["readiness"]["functions_returned"], 0)
+        self.assertFalse(aeneas_nomatch["readiness"]["functions_truncated"])
+
+        for bad_max_fn in (0, 501):
+            bad_aeneas = _call_tool_inprocess(
+                self.server,
+                "leancat_aeneas",
+                {"path": str(MULTIFILE_WRITE_ASYM_VULN), "max_functions": bad_max_fn},
+                msg_id=102,
+            )
+            self.assertIs(bad_aeneas["result"]["isError"], True)
+            self.assertIn("max_functions", bad_aeneas["result"]["content"][0]["text"])
+
+        bad_status = _call_tool_inprocess(
+            self.server,
+            "leancat_aeneas",
+            {"path": str(MULTIFILE_WRITE_ASYM_VULN), "status_filter": "bogus"},
+            msg_id=103,
+        )
+        self.assertIs(bad_status["result"]["isError"], True)
+        self.assertIn("status_filter", bad_status["result"]["content"][0]["text"])
+
+        # 3. leancat_poc: max_pocs, pocs_truncated, reject max_pocs=101
+        poc_full = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_poc",
+                {"path": str(VAULT_ALIASING_VULN), "harness": "litesvm"},
+                msg_id=104,
+            )
+        )
+        self.assertGreaterEqual(poc_full["total_pocs"], 2)
+        self.assertEqual(poc_full["pocs_returned"], len(poc_full["pocs"]))
+        self.assertFalse(poc_full["pocs_truncated"])
+
+        poc_cap = self._assert_tool_ok(
+            _call_tool_inprocess(
+                self.server,
+                "leancat_poc",
+                {"path": str(VAULT_ALIASING_VULN), "harness": "litesvm", "max_pocs": 1},
+                msg_id=105,
+            )
+        )
+        self.assertEqual(len(poc_cap["pocs"]), 1)
+        self.assertEqual(poc_cap["pocs_returned"], 1)
+        self.assertEqual(poc_cap["total_pocs"], poc_full["total_pocs"])
+        self.assertTrue(poc_cap["pocs_truncated"])
+
+        for bad_max_poc in (0, 101):
+            bad_poc = _call_tool_inprocess(
+                self.server,
+                "leancat_poc",
+                {"path": str(VAULT_ALIASING_VULN), "max_pocs": bad_max_poc},
+                msg_id=106,
+            )
+            self.assertIs(bad_poc["result"]["isError"], True)
+            self.assertIn("max_pocs", bad_poc["result"]["content"][0]["text"])
+
 
 class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
     """Adversarial security, jail escape, malformed JSON, and oversized frame tests."""
@@ -831,8 +1105,8 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
         self.assertIn("--allow-remote", resps[0]["result"]["content"][0]["text"])
 
     def test_malformed_json_unknown_method_and_unknown_tool_recovery(self) -> None:
-        # Send malformed NDJSON, then unknown method, then unknown tool, then valid ping
-        # Server MUST return -32700, -32601, isError: True, and stay alive for ping!
+        # Send malformed NDJSON, unknown method, unknown tool, non-object arguments, then valid ping.
+        # Server MUST return -32700, -32601, -32602, -32602, and stay alive for ping!
         stdin_bytes = (
             b"{not valid json\n"
             + _encode_ndjson({"jsonrpc": "2.0", "id": 2, "method": "no/such/method"})
@@ -844,12 +1118,20 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
                     "params": {"name": "leancat_does_not_exist", "arguments": {}},
                 }
             )
-            + _encode_ndjson({"jsonrpc": "2.0", "id": 4, "method": "ping"})
+            + _encode_ndjson(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "leancat_doctor", "arguments": ["not-an-object"]},
+                }
+            )
+            + _encode_ndjson({"jsonrpc": "2.0", "id": 5, "method": "ping"})
         )
         proc = _run_mcp_subprocess(stdin_bytes)
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr.decode('utf-8', 'replace')}")
         resps = _parse_ndjson_stream(proc.stdout)
-        self.assertEqual(len(resps), 4)
+        self.assertEqual(len(resps), 5)
 
         # 1: Parse error (-32700)
         self.assertIsNone(resps[0]["id"])
@@ -859,14 +1141,19 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
         self.assertEqual(resps[1]["id"], 2)
         self.assertEqual(resps[1]["error"]["code"], JSONRPC_METHOD_NOT_FOUND)
 
-        # 3: Unknown tool -> MCP isError: True
+        # 3: Unknown tool -> JSON-RPC -32602
         self.assertEqual(resps[2]["id"], 3)
-        self.assertIs(resps[2]["result"]["isError"], True)
-        self.assertIn("Unknown", resps[2]["result"]["content"][0]["text"])
+        self.assertEqual(resps[2]["error"]["code"], JSONRPC_INVALID_PARAMS)
+        self.assertIn("Unknown tool", resps[2]["error"]["message"])
 
-        # 4: Server stayed alive and answered ping cleanly
+        # 4: Non-object tool arguments -> JSON-RPC -32602
         self.assertEqual(resps[3]["id"], 4)
-        self.assertEqual(resps[3]["result"], {})
+        self.assertEqual(resps[3]["error"]["code"], JSONRPC_INVALID_PARAMS)
+        self.assertIn("arguments", resps[3]["error"]["message"])
+
+        # 5: Server stayed alive and answered ping cleanly
+        self.assertEqual(resps[4]["id"], 5)
+        self.assertEqual(resps[4]["result"], {})
 
     def test_malformed_content_length_json_recovers(self) -> None:
         bad_body = b"{broken"
@@ -920,7 +1207,7 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
         assert bad_ver is not None
         self.assertEqual(bad_ver["error"]["code"], JSONRPC_INVALID_REQUEST)
 
-        # Unknown resource URI -> -32602
+        # Unknown resource URI -> MCP -32002 (MCP_RESOURCE_NOT_FOUND)
         bad_res = server.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -930,7 +1217,32 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
             }
         )
         assert bad_res is not None
-        self.assertEqual(bad_res["error"]["code"], JSONRPC_INVALID_PARAMS)
+        self.assertEqual(bad_res["error"]["code"], MCP_RESOURCE_NOT_FOUND)
+        self.assertEqual(MCP_RESOURCE_NOT_FOUND, -32002)
+
+        # Unknown resource scheme -> MCP -32002; missing/non-str uri -> -32602
+        bad_scheme = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "resources/read",
+                "params": {"uri": "https://example.com/resource"},
+            }
+        )
+        assert bad_scheme is not None
+        self.assertEqual(bad_scheme["error"]["code"], MCP_RESOURCE_NOT_FOUND)
+
+        for bad_uri_params in ({}, {"uri": 123}, {"uri": "   "}):
+            missing_uri = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "resources/read",
+                    "params": bad_uri_params,
+                }
+            )
+            assert missing_uri is not None
+            self.assertEqual(missing_uri["error"]["code"], JSONRPC_INVALID_PARAMS)
 
         # Unknown prompt -> -32602
         bad_prompt = server.handle_message(
@@ -953,6 +1265,332 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
         )
         self.assertIs(bad_arg["result"]["isError"], True)
         self.assertIn("Unknown argument", bad_arg["result"]["content"][0]["text"])
+
+    def test_json_null_returns_invalid_request_and_keeps_subprocess_alive(self) -> None:
+        # 1. NDJSON: `null\n` returns -32600 and server stays alive for ping
+        nd_in = b"null\n" + _encode_ndjson({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        proc_nd = _run_mcp_subprocess(nd_in)
+        self.assertEqual(proc_nd.returncode, 0, msg=f"stderr: {proc_nd.stderr.decode('utf-8', 'replace')}")
+        nd_resps = _parse_ndjson_stream(proc_nd.stdout)
+        self.assertEqual(len(nd_resps), 2)
+        self.assertIsNone(nd_resps[0]["id"])
+        self.assertEqual(nd_resps[0]["error"]["code"], JSONRPC_INVALID_REQUEST)
+        self.assertEqual(nd_resps[1]["id"], 7)
+        self.assertEqual(nd_resps[1]["result"], {})
+
+        # 2. LSP Content-Length: `Content-Length: 4\r\n\r\nnull` returns -32600 and stays alive
+        cl_in = b"Content-Length: 4\r\n\r\nnull" + _encode_content_length(
+            {"jsonrpc": "2.0", "id": 8, "method": "ping"}
+        )
+        proc_cl = _run_mcp_subprocess(cl_in)
+        self.assertEqual(proc_cl.returncode, 0, msg=f"stderr: {proc_cl.stderr.decode('utf-8', 'replace')}")
+        cl_resps = _parse_content_length_stream(proc_cl.stdout)
+        self.assertEqual(len(cl_resps), 2)
+        self.assertIsNone(cl_resps[0]["id"])
+        self.assertEqual(cl_resps[0]["error"]["code"], JSONRPC_INVALID_REQUEST)
+        self.assertEqual(cl_resps[1]["id"], 8)
+        self.assertEqual(cl_resps[1]["result"], {})
+
+    def test_malformed_lsp_header_drains_body_and_locks_content_length_framing(self) -> None:
+        # Malformed header line alongside valid Content-Length MUST drain body cleanly
+        # so the orphaned body is never parsed as NDJSON and stdout stays strictly Content-Length.
+        orphaned_body = b'{"jsonrpc":"2.0","id":999,"method":"ping"}'
+        bad_lsp = (
+            f"Content-Length: {len(orphaned_body)}\r\nGarbage\r\n\r\n".encode("ascii")
+            + orphaned_body
+        )
+        follow_ping = _encode_content_length({"jsonrpc": "2.0", "id": 10, "method": "ping"})
+        proc = _run_mcp_subprocess(bad_lsp + follow_ping)
+        self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr.decode('utf-8', 'replace')}")
+        resps = _parse_content_length_stream(proc.stdout)
+        self.assertEqual(len(resps), 2)
+        self.assertIsNone(resps[0]["id"])
+        self.assertEqual(resps[0]["error"]["code"], JSONRPC_INVALID_REQUEST)
+        self.assertIn("Malformed MCP header", resps[0]["error"]["message"])
+        self.assertEqual(resps[1]["id"], 10)
+        self.assertEqual(resps[1]["result"], {})
+
+        # Once a Content-Length session starts, subsequent NDJSON-style parse errors
+        # MUST still be emitted with Content-Length framing (zero mixed NDJSON leakage).
+        locked_in = (
+            _encode_content_length({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            + b"{broken ndjson line\n"
+            + _encode_content_length({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        )
+        proc_locked = _run_mcp_subprocess(locked_in)
+        self.assertEqual(proc_locked.returncode, 0)
+        locked_resps = _parse_content_length_stream(proc_locked.stdout)
+        self.assertEqual(len(locked_resps), 3)
+        self.assertEqual(locked_resps[0]["id"], 1)
+        self.assertEqual(locked_resps[0]["result"], {})
+        self.assertIsNone(locked_resps[1]["id"])
+        self.assertEqual(locked_resps[1]["error"]["code"], JSONRPC_PARSE_ERROR)
+        self.assertEqual(locked_resps[2]["id"], 2)
+        self.assertEqual(locked_resps[2]["result"], {})
+
+    def test_jsonrpc_batch_arrays_and_empty_batch(self) -> None:
+        server = MCPServer(root=ROOT)
+
+        # In-process mixed batch: [req1, notif, req2] -> [resp1, resp2]
+        mixed = [
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": "two", "method": "ping"},
+        ]
+        mixed_resp = server.handle_message(mixed)
+        self.assertIsInstance(mixed_resp, list)
+        assert isinstance(mixed_resp, list)
+        self.assertEqual([r["id"] for r in mixed_resp], [1, "two"])
+        self.assertEqual(mixed_resp[0]["result"], {})
+        self.assertEqual(mixed_resp[1]["result"], {})
+
+        # All-notification batch returns None
+        notif_batch = [
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+        ]
+        self.assertIsNone(server.handle_message(notif_batch))
+
+        # Empty batch [] returns -32600
+        empty_resp = server.handle_message([])
+        self.assertIsInstance(empty_resp, dict)
+        assert isinstance(empty_resp, dict)
+        self.assertIsNone(empty_resp["id"])
+        self.assertEqual(empty_resp["error"]["code"], JSONRPC_INVALID_REQUEST)
+
+        # Live subprocess over BOTH NDJSON and Content-Length
+        trailing_ping = {"jsonrpc": "2.0", "id": 99, "method": "ping"}
+        for encoder, parser in (
+            (_encode_ndjson, _parse_ndjson_stream),
+            (_encode_content_length, _parse_content_length_stream),
+        ):
+            stdin_bytes = (
+                encoder(mixed)
+                + encoder(notif_batch)
+                + encoder([])
+                + encoder(trailing_ping)
+            )
+            proc = _run_mcp_subprocess(stdin_bytes)
+            self.assertEqual(
+                proc.returncode, 0, msg=f"stderr: {proc.stderr.decode('utf-8', 'replace')}"
+            )
+            frames = parser(proc.stdout, allow_batch=True)
+            # Expect 3 frames: mixed batch response array, empty-batch error, trailing ping
+            # (all-notification batch emitted ZERO frames)
+            self.assertEqual(len(frames), 3)
+            self.assertIsInstance(frames[0], list)
+            self.assertEqual([r["id"] for r in frames[0]], [1, "two"])
+            self.assertIsInstance(frames[1], dict)
+            self.assertIsNone(frames[1]["id"])
+            self.assertEqual(frames[1]["error"]["code"], JSONRPC_INVALID_REQUEST)
+            self.assertEqual(frames[2]["id"], 99)
+            self.assertEqual(frames[2]["result"], {})
+
+    def test_jsonrpc_id_validation_and_notifications_with_id(self) -> None:
+        server = MCPServer(root=ROOT)
+
+        # Invalid id types must return -32600 with id: null
+        for bad_id in (True, False, None, {}, [], 1.5):
+            resp = server.handle_message(
+                {"jsonrpc": "2.0", "id": bad_id, "method": "ping"}
+            )
+            assert isinstance(resp, dict)
+            self.assertIsNone(resp["id"], msg=f"bad_id={bad_id!r} should produce id: None")
+            self.assertEqual(
+                resp["error"]["code"],
+                JSONRPC_INVALID_REQUEST,
+                msg=f"bad_id={bad_id!r} should return -32600",
+            )
+
+        # Valid edge ids: 0 and "" must succeed and echo exact id
+        resp_zero = server.handle_message({"jsonrpc": "2.0", "id": 0, "method": "ping"})
+        assert isinstance(resp_zero, dict)
+        self.assertIs(type(resp_zero["id"]), int)
+        self.assertEqual(resp_zero["id"], 0)
+        self.assertEqual(resp_zero["result"], {})
+
+        resp_empty_str = server.handle_message({"jsonrpc": "2.0", "id": "", "method": "ping"})
+        assert isinstance(resp_empty_str, dict)
+        self.assertEqual(resp_empty_str["id"], "")
+        self.assertEqual(resp_empty_str["result"], {})
+
+        # notifications/initialized with an "id" field returns -32600
+        notif_with_id = server.handle_message(
+            {"jsonrpc": "2.0", "id": 42, "method": "notifications/initialized"}
+        )
+        assert isinstance(notif_with_id, dict)
+        self.assertEqual(notif_with_id["id"], 42)
+        self.assertEqual(notif_with_id["error"]["code"], JSONRPC_INVALID_REQUEST)
+
+    def test_resources_templates_list_and_prompts_get_validation(self) -> None:
+        server = MCPServer(root=ROOT)
+
+        # resources/templates/list -> {"resourceTemplates": []}
+        tpl_resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "resources/templates/list"}
+        )
+        assert isinstance(tpl_resp, dict)
+        self.assertEqual(tpl_resp["result"], {"resourceTemplates": []})
+
+        # prompts/get rejects missing path and non-string path (e.g., 123) with -32602
+        for bad_params in (
+            {"name": "solana-audit-workflow"},
+            {"name": "solana-audit-workflow", "arguments": {}},
+            {"name": "solana-audit-workflow", "arguments": {"path": 123}},
+            {"name": "solana-audit-workflow", "arguments": {"path": ""}},
+            {"name": "solana-audit-workflow", "arguments": {"path": "   "}},
+            {"name": "solana-pr-security-review", "arguments": {"path": 123}},
+            {"name": "solana-audit-workflow", "arguments": ["not-a-dict"]},
+        ):
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "prompts/get",
+                    "params": bad_params,
+                }
+            )
+            assert isinstance(resp, dict)
+            self.assertEqual(
+                resp["error"]["code"],
+                JSONRPC_INVALID_PARAMS,
+                msg=f"params={bad_params!r} must return -32602",
+            )
+
+    def test_range_limits_and_empty_list_filters_rejected(self) -> None:
+        server = MCPServer(root=ROOT)
+
+        # max_findings > 500 (501) and < 1 (0) rejected with isError: True
+        for bad_limit in (501, 0):
+            resp = _call_tool_inprocess(
+                server,
+                "leancat_audit",
+                {"path": str(VAULT_ALIASING_VULN), "max_findings": bad_limit},
+                msg_id=1,
+            )
+            self.assertIs(resp["result"]["isError"], True)
+            self.assertIn("max_findings", resp["result"]["content"][0]["text"])
+
+        # Empty list filters rejected with isError: True
+        r_poc = _call_tool_inprocess(
+            server,
+            "leancat_poc",
+            {"path": str(VAULT_ALIASING_VULN), "finding_ids": []},
+            msg_id=2,
+        )
+        self.assertIs(r_poc["result"]["isError"], True)
+        self.assertIn("finding_ids", r_poc["result"]["content"][0]["text"])
+
+        r_theorems = _call_tool_inprocess(
+            server,
+            "leancat_verify",
+            {"path": str(VAULT_CONTRACT_VALID), "only_theorems": []},
+            msg_id=3,
+        )
+        self.assertIs(r_theorems["result"]["isError"], True)
+        self.assertIn("only_theorems", r_theorems["result"]["content"][0]["text"])
+
+        r_candidates = _call_tool_inprocess(
+            server,
+            "leancat_verify",
+            {"path": str(VAULT_CONTRACT_VALID), "candidate_ids": []},
+            msg_id=4,
+        )
+        self.assertIs(r_candidates["result"]["isError"], True)
+        self.assertIn("candidate_ids", r_candidates["result"]["content"][0]["text"])
+
+    def test_allow_remote_sets_open_world_hint_on_path_tools(self) -> None:
+        path_tools = {
+            "leancat_audit",
+            "leancat_graph",
+            "leancat_poc",
+            "leancat_contracts",
+            "leancat_verify",
+            "leancat_aeneas",
+        }
+        non_path_tools = {"leancat_exploits", "leancat_doctor"}
+
+        # Default (allow_remote=False): all tools have openWorldHint=False
+        local_server = MCPServer(root=ROOT, allow_remote=False)
+        local_list = local_server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        )
+        assert isinstance(local_list, dict)
+        for tool in local_list["result"]["tools"]:
+            self.assertIs(tool["annotations"]["openWorldHint"], False)
+
+        # Live subprocess with --allow-remote: path tools get openWorldHint=True
+        proc = _run_mcp_subprocess(
+            _encode_ndjson({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            extra_args=("--root", str(ROOT), "--allow-remote"),
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr.decode('utf-8', 'replace')}")
+        resps = _parse_ndjson_stream(proc.stdout)
+        self.assertEqual(len(resps), 1)
+        by_name = {t["name"]: t for t in resps[0]["result"]["tools"]}
+        self.assertEqual(set(by_name.keys()), path_tools | non_path_tools)
+        for name in path_tools:
+            self.assertIs(
+                by_name[name]["annotations"]["openWorldHint"],
+                True,
+                msg=f"{name} must set openWorldHint=True when --allow-remote is enabled",
+            )
+            self.assertIn(
+                "GitHub",
+                by_name[name]["inputSchema"]["properties"]["path"]["description"],
+            )
+        for name in non_path_tools:
+            self.assertIs(
+                by_name[name]["annotations"]["openWorldHint"],
+                False,
+                msg=f"{name} must keep openWorldHint=False even with --allow-remote",
+            )
+
+    def test_ancestor_cargo_toml_outside_root_jail_not_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            jail = outer / "jail"
+            subcrate = jail / "subcrate"
+            (subcrate / "src").mkdir(parents=True)
+
+            # Ancestor workspace Cargo.toml OUTSIDE --root jail enables overflow-checks = true
+            (outer / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["jail/subcrate"]\n\n'
+                "[profile.release]\noverflow-checks = true\n",
+                encoding="utf-8",
+            )
+            # Sub-crate Cargo.toml INSIDE --root jail has NO overflow-checks setting
+            (subcrate / "Cargo.toml").write_text(
+                '[package]\nname = "subcrate"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dependencies]\nanchor-lang = "0.30.1"\n',
+                encoding="utf-8",
+            )
+            shutil.copyfile(VAULT_ALIASING_VULN / "src/lib.rs", subcrate / "src/lib.rs")
+
+            # Positive control: when --root is `outer`, ancestor Cargo.toml IS inside root
+            # and suppresses SOL-009 via overflow-checks = true.
+            srv_outer = MCPServer(root=outer)
+            resp_outer = _call_tool_inprocess(
+                srv_outer, "leancat_audit", {"path": "jail/subcrate"}, msg_id=1
+            )
+            outer_data = json.loads(resp_outer["result"]["content"][0]["text"])
+            outer_rules = {f["rule_id"] for f in outer_data["findings"]}
+            self.assertNotIn("SOL-009", outer_rules)
+
+            # Jail enforcement: when --root is `jail`, outer/Cargo.toml is OUTSIDE jail
+            # and MUST NOT be read, so SOL-009 is NOT suppressed!
+            srv_jail = MCPServer(root=jail)
+            resp_jail = _call_tool_inprocess(
+                srv_jail, "leancat_audit", {"path": "subcrate"}, msg_id=2
+            )
+            self.assertIs(resp_jail["result"]["isError"], False)
+            jail_data = json.loads(resp_jail["result"]["content"][0]["text"])
+            jail_rules = {f["rule_id"] for f in jail_data["findings"]}
+            self.assertIn(
+                "SOL-009",
+                jail_rules,
+                "Ancestor Cargo.toml outside --root jail must NOT be read to suppress SOL-009",
+            )
 
 
 class TestMCPCLIPrintConfig(unittest.TestCase):
@@ -1006,18 +1644,7 @@ class TestMCPCLIPrintConfig(unittest.TestCase):
                 self.assertEqual(out_plain, render_mcp_client_config(client))
                 self.assertEqual(out_rooted, render_mcp_client_config(client, root=jail_root))
 
-                if client == "claude":
-                    self.assertIn("claude mcp add leancat -- leancat mcp", out_plain)
-                    self.assertIn("--root", out_rooted)
-                    self.assertIn(resolved_root_str, out_rooted)
-                    # Embedded JSON block in claude snippet must be valid JSON
-                    json_part = out_rooted.split("# Or add to .mcp.json:\n", 1)[1]
-                    parsed = json.loads(json_part)
-                    self.assertEqual(
-                        parsed["mcpServers"]["leancat"]["args"],
-                        ["mcp", "--root", resolved_root_str],
-                    )
-                elif client == "codex":
+                if client == "codex":
                     self.assertIn("[mcp_servers.leancat]", out_plain)
                     self.assertIn('command = "leancat"', out_plain)
                     self.assertIn('args = ["mcp"]', out_plain)
@@ -1025,7 +1652,7 @@ class TestMCPCLIPrintConfig(unittest.TestCase):
                     self.assertIn("--root", out_rooted)
                     self.assertIn(resolved_root_str, out_rooted)
                 else:
-                    # cursor, antigravity, generic -> pure JSON mcpServers block
+                    # claude, cursor, antigravity, generic -> pure valid JSON mcpServers block
                     parsed_plain = json.loads(out_plain)
                     self.assertEqual(
                         parsed_plain["mcpServers"]["leancat"],
@@ -1038,6 +1665,91 @@ class TestMCPCLIPrintConfig(unittest.TestCase):
                             "command": "leancat",
                             "args": ["mcp", "--root", resolved_root_str],
                         },
+                    )
+
+    def test_empty_root_rejected_and_print_config_validates_root_and_preserves_allow_remote(
+        self,
+    ) -> None:
+        # 1. MCPServer and render_mcp_client_config reject empty/whitespace root
+        for bad in ("", "   "):
+            with self.assertRaises(ValueError):
+                MCPServer(root=bad)
+            with self.assertRaises(ValueError):
+                render_mcp_client_config("claude", root=bad)
+
+        # 2. CLI rejects --root "" and --root "   " with exit 2 and empty stdout
+        for bad in ("", "   "):
+            proc = subprocess.run(
+                [sys.executable, str(CLI_SCRIPT), "mcp", "--root", bad],
+                input=b"",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(ROOT),
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stdout, b"", "stdout MUST stay empty on CLI error")
+            self.assertTrue(proc.stderr.strip())
+
+        # 3. --print-config validates --root (empty or nonexistent -> exit 2, empty stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            jail_root = Path(tmp).resolve()
+            missing_root = jail_root / "does-not-exist"
+            for bad_root in ("", "   ", str(missing_root)):
+                proc_bad = subprocess.run(
+                    [
+                        sys.executable,
+                        str(CLI_SCRIPT),
+                        "mcp",
+                        "--print-config",
+                        "claude",
+                        "--root",
+                        bad_root,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(ROOT),
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc_bad.returncode, 2)
+                self.assertEqual(proc_bad.stdout, "")
+                self.assertTrue(proc_bad.stderr.strip())
+
+            # 4. --print-config preserves --allow-remote (with and without --root) for all 5 clients
+            resolved_root_str = str(jail_root)
+            for client in SUPPORTED_MCP_CLIENTS:
+                proc_rem = subprocess.run(
+                    [
+                        sys.executable,
+                        str(CLI_SCRIPT),
+                        "mcp",
+                        "--print-config",
+                        client,
+                        "--root",
+                        resolved_root_str,
+                        "--allow-remote",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(ROOT),
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc_rem.returncode, 0, msg=f"{client}: {proc_rem.stderr}")
+                self.assertEqual(proc_rem.stderr, "")
+                self.assertEqual(
+                    proc_rem.stdout,
+                    render_mcp_client_config(client, root=jail_root, allow_remote=True),
+                )
+                if client == "codex":
+                    self.assertIn('"--allow-remote"', proc_rem.stdout)
+                    self.assertIn(resolved_root_str, proc_rem.stdout)
+                else:
+                    parsed = json.loads(proc_rem.stdout)
+                    self.assertEqual(
+                        parsed["mcpServers"]["leancat"]["args"],
+                        ["mcp", "--root", resolved_root_str, "--allow-remote"],
                     )
 
     def test_cli_invalid_root_exits_2_on_stderr_with_empty_stdout(self) -> None:

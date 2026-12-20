@@ -12,10 +12,9 @@ import contextlib
 import json
 import platform
 import re
-import shlex
 import sys
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 
 from leancat import __version__
 from leancat.aeneas import (
@@ -53,11 +52,26 @@ JSONRPC_INVALID_REQUEST: int = -32600
 JSONRPC_METHOD_NOT_FOUND: int = -32601
 JSONRPC_INVALID_PARAMS: int = -32602
 JSONRPC_INTERNAL_ERROR: int = -32603
+MCP_RESOURCE_NOT_FOUND: int = -32002
 
 _MAX_HEADER_LINES: int = 32
 _MAX_FINDINGS_LIMIT: int = 500
 _DEFAULT_MAX_FINDINGS: int = 50
+_MAX_GRAPH_ITEMS_LIMIT: int = 500
+_DEFAULT_GRAPH_MAX_ITEMS: int = 20
+_MAX_AENEAS_FUNCTIONS_LIMIT: int = 500
+_DEFAULT_AENEAS_MAX_FUNCTIONS: int = 50
+_MAX_POCS_LIMIT: int = 100
+_DEFAULT_MAX_POCS: int = 10
 _VALID_AUDIT_SEVERITIES: Tuple[str, ...] = ("all", "critical", "high", "medium", "low")
+_VALID_AENEAS_STATUSES: Tuple[str, ...] = ("all", "ready", "refactorable", "incompatible")
+_GRAPH_LIST_KEYS: Tuple[str, ...] = (
+    "modules",
+    "helper_functions",
+    "cross_file_edges",
+    "shared_state_accounts",
+    "pda_namespaces",
+)
 _HEADER_LINE_RE = re.compile(rb"^[A-Za-z0-9-]+:")
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -79,6 +93,7 @@ __all__ = [
     "MCPFramingError",
     "MCPServer",
     "MCP_PROTOCOL_VERSIONS",
+    "MCP_RESOURCE_NOT_FOUND",
     "SUPPORTED_MCP_CLIENTS",
     "read_mcp_message",
     "render_mcp_client_config",
@@ -185,15 +200,28 @@ def read_mcp_message(
                     framing="content-length",
                 )
 
+            malformed_header = False
             for hline in header_lines:
                 if b":" not in hline:
-                    raise MCPFramingError(
-                        JSONRPC_INVALID_REQUEST,
-                        "Malformed MCP header line.",
-                        framing="content-length",
-                    )
+                    malformed_header = True
+                    continue
                 key, val = hline.split(b":", 1)
                 headers[key.strip().lower()] = val.strip()
+
+            if malformed_header:
+                raw_len = headers.get(b"content-length")
+                if raw_len is not None:
+                    try:
+                        drain_len = int(raw_len.decode("ascii"))
+                    except (UnicodeDecodeError, ValueError):
+                        drain_len = -1
+                    if 0 <= drain_len <= max_bytes:
+                        _read_exact(stream, drain_len)
+                raise MCPFramingError(
+                    JSONRPC_INVALID_REQUEST,
+                    "Malformed MCP header line.",
+                    framing="content-length",
+                )
 
             raw_len = headers.get(b"content-length")
             if raw_len is None:
@@ -261,7 +289,7 @@ def read_mcp_message(
 
 def write_mcp_message(
     stream: BinaryIO,
-    payload: Dict[str, Any],
+    payload: Union[Dict[str, Any], List[Dict[str, Any]]],
     *,
     framing: str = "ndjson",
 ) -> None:
@@ -297,8 +325,12 @@ def _jsonrpc_error(msg_id: Any, code: int, message: str) -> Dict[str, Any]:
 
 def _tool_ok_result(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
-        "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
-        "structuredContent": payload,
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(payload, separators=(",", ":"), ensure_ascii=False),
+            }
+        ],
         "isError": False,
     }
 
@@ -358,6 +390,11 @@ def _sanitize_playbook(playbook: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_valid_jsonrpc_id(value: Any) -> bool:
+    """Return True if `value` is a valid JSON-RPC 2.0 / MCP request ID (str or int, not bool)."""
+    return isinstance(value, (str, int)) and not isinstance(value, bool)
+
+
 def _validate_bool(value: Any, name: str, default: bool = False) -> bool:
     if value is None:
         return default
@@ -366,11 +403,49 @@ def _validate_bool(value: Any, name: str, default: bool = False) -> bool:
     return value
 
 
+def _validate_int_range(
+    value: Any,
+    name: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"Parameter '{name}' must be an integer between {minimum} and {maximum}."
+        )
+    if value < minimum or value > maximum:
+        raise ValueError(
+            f"Parameter '{name}' must be between {minimum} and {maximum} (got {value})."
+        )
+    return value
+
+
+def _validate_optional_str(value: Any, name: str) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"Parameter '{name}' must be a string.")
+    if _CONTROL_CHAR_RE.search(value):
+        raise ValueError(f"Parameter '{name}' contains invalid control characters.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"Parameter '{name}' must be a non-empty string if provided.")
+    return cleaned
+
+
 def _validate_str_list(value: Any, name: str) -> Optional[List[str]]:
     if value is None:
         return None
     if not isinstance(value, list):
         raise ValueError(f"Parameter '{name}' must be a list of strings.")
+    if not value:
+        raise ValueError(
+            f"Parameter '{name}' must not be empty; omit it to include all items."
+        )
     cleaned: List[str] = []
     for item in value:
         if not isinstance(item, str) or not item.strip():
@@ -378,7 +453,33 @@ def _validate_str_list(value: Any, name: str) -> Optional[List[str]]:
         if _CONTROL_CHAR_RE.search(item):
             raise ValueError(f"Parameter '{name}' contains invalid control characters.")
         cleaned.append(item.strip())
-    return cleaned or None
+    return cleaned
+
+
+def _graph_item_matches_file(item: Any, file_filter: str) -> bool:
+    """Return True if a workspace graph item references a file matching `file_filter`."""
+    if not isinstance(item, dict):
+        return False
+    for key in ("file", "caller_file", "callee_file"):
+        val = item.get(key)
+        if isinstance(val, str) and file_filter in val:
+            return True
+    for list_key in ("writer_files", "reader_files"):
+        vals = item.get(list_key)
+        if isinstance(vals, list) and any(
+            isinstance(v, str) and file_filter in v for v in vals
+        ):
+            return True
+    for nested_key in ("writers", "readers"):
+        nested = item.get(nested_key)
+        if isinstance(nested, list) and any(
+            isinstance(sub, dict)
+            and isinstance(sub.get("file"), str)
+            and file_filter in sub["file"]
+            for sub in nested
+        ):
+            return True
+    return False
 
 
 def _reject_unknown_args(arguments: Dict[str, Any], allowed: Sequence[str]) -> None:
@@ -450,6 +551,31 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                     "description": "Include test files in graph indexing (default: false).",
                     "default": False,
                 },
+                "summary_only": {
+                    "type": "boolean",
+                    "description": (
+                        "Return only counts and summary metadata with empty list fields "
+                        "(default: false)."
+                    ),
+                    "default": False,
+                },
+                "max_items": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_GRAPH_ITEMS_LIMIT,
+                    "description": (
+                        f"Maximum items returned per graph collection "
+                        f"(1-{_MAX_GRAPH_ITEMS_LIMIT}, default: {_DEFAULT_GRAPH_MAX_ITEMS})."
+                    ),
+                    "default": _DEFAULT_GRAPH_MAX_ITEMS,
+                },
+                "file": {
+                    "type": "string",
+                    "description": (
+                        "Optional case-sensitive substring filter matching file, caller_file, "
+                        "or callee_file."
+                    ),
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -485,6 +611,16 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                     "type": "boolean",
                     "description": "Include test files during audit discovery (default: false).",
                     "default": False,
+                },
+                "max_pocs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_POCS_LIMIT,
+                    "description": (
+                        f"Maximum number of PoC harnesses to return "
+                        f"(1-{_MAX_POCS_LIMIT}, default: {_DEFAULT_MAX_POCS})."
+                    ),
+                    "default": _DEFAULT_MAX_POCS,
                 },
             },
             "required": ["path"],
@@ -580,6 +716,39 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                     "description": "Include test files during workspace ingestion (default: false).",
                     "default": False,
                 },
+                "summary_only": {
+                    "type": "boolean",
+                    "description": (
+                        "Return only readiness counts and blocker summary with empty function "
+                        "lists (default: false)."
+                    ),
+                    "default": False,
+                },
+                "max_functions": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_AENEAS_FUNCTIONS_LIMIT,
+                    "description": (
+                        f"Maximum total functions returned across readiness lists "
+                        f"(1-{_MAX_AENEAS_FUNCTIONS_LIMIT}, default: {_DEFAULT_AENEAS_MAX_FUNCTIONS})."
+                    ),
+                    "default": _DEFAULT_AENEAS_MAX_FUNCTIONS,
+                },
+                "status_filter": {
+                    "type": "string",
+                    "enum": list(_VALID_AENEAS_STATUSES),
+                    "description": (
+                        "Filter returned functions by Aeneas readiness status "
+                        "('all', 'ready', 'refactorable', or 'incompatible')."
+                    ),
+                    "default": "all",
+                },
+                "file": {
+                    "type": "string",
+                    "description": (
+                        "Optional case-sensitive substring filter matching function file paths."
+                    ),
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -655,11 +824,20 @@ _PROMPT_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
 
 
 def _render_prompt_messages(name: str, arguments: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    if name not in ("solana-audit-workflow", "solana-pr-security-review"):
+        raise ValueError(f"Unknown prompt: {name!r}")
+
+    _reject_unknown_args(arguments, ("path",))
     raw_path = arguments.get("path")
-    if raw_path is None or not str(raw_path).strip():
-        target_path = "."
-    else:
-        target_path = _CONTROL_CHAR_RE.sub(" ", str(raw_path)).strip() or "."
+    if not isinstance(raw_path, str):
+        raise ValueError(
+            "Prompt argument 'path' is required and must be a non-empty string."
+        )
+    if _CONTROL_CHAR_RE.search(raw_path):
+        raise ValueError("Prompt argument 'path' contains invalid control characters.")
+    target_path = raw_path.strip()
+    if not target_path:
+        raise ValueError("Prompt argument 'path' must be a non-empty string.")
 
     if name == "solana-audit-workflow":
         text = (
@@ -717,10 +895,24 @@ def _render_prompt_messages(name: str, arguments: Dict[str, Any]) -> Tuple[str, 
 class MCPServer:
     """Read-only LEAN CAT Model Context Protocol (MCP) JSON-RPC 2.0 server."""
 
-    def __init__(self, root: Optional[Path] = None, allow_remote: bool = False) -> None:
+    def __init__(
+        self, root: Optional[Union[Path, str]] = None, allow_remote: bool = False
+    ) -> None:
         self.allow_remote = bool(allow_remote)
         if root is not None:
-            raw_root = Path(root).expanduser()
+            if isinstance(root, str):
+                if not root.strip() or _CONTROL_CHAR_RE.search(root):
+                    raise ValueError(
+                        "MCP workspace root must be a non-empty directory path."
+                    )
+                raw_root_str = root.strip()
+            else:
+                raw_root_str = str(root)
+                if not raw_root_str.strip() or _CONTROL_CHAR_RE.search(raw_root_str):
+                    raise ValueError(
+                        "MCP workspace root must be a non-empty directory path."
+                    )
+            raw_root = Path(raw_root_str).expanduser()
             if not raw_root.exists() or not raw_root.is_dir():
                 raise ValueError(
                     f"MCP workspace root does not exist or is not a directory: {root}"
@@ -830,8 +1022,25 @@ class MCPServer:
     # JSON-RPC / MCP Protocol Dispatch
     # -----------------------------------------------------------------------
 
-    def handle_message(self, msg: Any) -> Optional[Dict[str, Any]]:
-        """Process a single decoded JSON-RPC 2.0 message and return a response dict or None."""
+    def handle_message(
+        self, msg: Any
+    ) -> Optional[Union[Dict[str, Any], List[Dict[str, Any]]]]:
+        """Process a decoded JSON-RPC 2.0 message or batch array and return response(s) or None."""
+        if isinstance(msg, list):
+            if not msg:
+                return _jsonrpc_error(
+                    None, JSONRPC_INVALID_REQUEST, "Invalid Request: empty batch."
+                )
+            responses: List[Dict[str, Any]] = []
+            for item in msg:
+                resp = self._handle_single_message(item)
+                if resp is not None:
+                    responses.append(resp)
+            return responses if responses else None
+        return self._handle_single_message(msg)
+
+    def _handle_single_message(self, msg: Any) -> Optional[Dict[str, Any]]:
+        """Process a single decoded JSON-RPC 2.0 request/notification object."""
         if not isinstance(msg, dict):
             return _jsonrpc_error(
                 None, JSONRPC_INVALID_REQUEST, "Invalid Request: expected a JSON object."
@@ -839,6 +1048,12 @@ class MCPServer:
 
         has_id = "id" in msg
         msg_id = msg.get("id")
+        if has_id and not _is_valid_jsonrpc_id(msg_id):
+            return _jsonrpc_error(
+                None,
+                JSONRPC_INVALID_REQUEST,
+                "Invalid Request: 'id' must be a string or integer.",
+            )
 
         if msg.get("jsonrpc") != "2.0":
             if not has_id:
@@ -859,6 +1074,13 @@ class MCPServer:
         if not has_id:
             return None
 
+        if method.startswith("notifications/"):
+            return _jsonrpc_error(
+                msg_id,
+                JSONRPC_INVALID_REQUEST,
+                "Invalid Request: notifications must not include an 'id'.",
+            )
+
         params = msg.get("params")
         if params is None:
             params = {}
@@ -877,14 +1099,14 @@ class MCPServer:
             return self._handle_tools_call(msg_id, params)
         if method == "resources/list":
             return _jsonrpc_result(msg_id, self._handle_resources_list())
+        if method == "resources/templates/list":
+            return _jsonrpc_result(msg_id, {"resourceTemplates": []})
         if method == "resources/read":
             return self._handle_resources_read(msg_id, params)
         if method == "prompts/list":
             return _jsonrpc_result(msg_id, self._handle_prompts_list())
         if method == "prompts/get":
             return self._handle_prompts_get(msg_id, params)
-        if method in ("notifications/initialized", "notifications/cancelled"):
-            return _jsonrpc_result(msg_id, {})
 
         return _jsonrpc_error(
             msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"
@@ -915,7 +1137,19 @@ class MCPServer:
         }
 
     def _handle_tools_list(self) -> Dict[str, Any]:
-        return {"tools": [json.loads(json.dumps(tool)) for tool in _TOOL_DEFINITIONS]}
+        tools = [json.loads(json.dumps(tool)) for tool in _TOOL_DEFINITIONS]
+        if self.allow_remote:
+            for tool in tools:
+                props = tool.get("inputSchema", {}).get("properties", {})
+                if "path" in props:
+                    tool["annotations"]["openWorldHint"] = True
+                    desc = str(props["path"].get("description", ""))
+                    if "GitHub" not in desc:
+                        props["path"]["description"] = (
+                            desc.rstrip(".")
+                            + ", or a remote GitHub repository URL (--allow-remote enabled)."
+                        )
+        return {"tools": tools}
 
     def _handle_tools_call(self, msg_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         name = params.get("name")
@@ -927,14 +1161,18 @@ class MCPServer:
         if arguments is None:
             arguments = {}
         elif not isinstance(arguments, dict):
-            return _jsonrpc_result(
-                msg_id, _tool_error_result("Tool 'arguments' must be a JSON object.")
+            return _jsonrpc_error(
+                msg_id,
+                JSONRPC_INVALID_PARAMS,
+                "Invalid params: tool 'arguments' must be a JSON object.",
             )
 
         handler = self._tool_handlers.get(name)
         if handler is None:
-            return _jsonrpc_result(
-                msg_id, _tool_error_result(f"Unknown LEAN CAT MCP tool: {name!r}")
+            return _jsonrpc_error(
+                msg_id,
+                JSONRPC_INVALID_PARAMS,
+                f"Unknown tool: {name!r}",
             )
 
         try:
@@ -967,13 +1205,13 @@ class MCPServer:
         prefix = "leancat://exploits/"
         if not uri.startswith(prefix):
             return _jsonrpc_error(
-                msg_id, JSONRPC_INVALID_PARAMS, f"Unknown resource URI: {uri!r}"
+                msg_id, MCP_RESOURCE_NOT_FOUND, f"Resource not found: {uri!r}"
             )
         playbook_id = uri[len(prefix) :].strip()
         playbook = self._playbooks_by_id.get(playbook_id)
         if playbook is None:
             return _jsonrpc_error(
-                msg_id, JSONRPC_INVALID_PARAMS, f"Unknown exploit playbook resource: {uri!r}"
+                msg_id, MCP_RESOURCE_NOT_FOUND, f"Resource not found: {uri!r}"
             )
         return _jsonrpc_result(
             msg_id,
@@ -1016,6 +1254,21 @@ class MCPServer:
     # 8 Read-Only Tool Implementations
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _target_metadata(ws: Any, resolved_target: str) -> Dict[str, Any]:
+        if ws.source_kind == "local_files" and not is_github_url(resolved_target):
+            tp = Path(resolved_target)
+            return {
+                "name": tp.name,
+                "origin": str(tp),
+                "source_kind": ws.source_kind,
+            }
+        return {
+            "name": ws.name,
+            "origin": ws.origin,
+            "source_kind": ws.source_kind,
+        }
+
     def _tool_audit(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _reject_unknown_args(args, ("path", "include_tests", "severity", "max_findings"))
         target = self._resolve_target_path(args.get("path"))
@@ -1031,15 +1284,17 @@ class MCPServer:
                 f"Parameter 'severity' must be one of: {', '.join(_VALID_AUDIT_SEVERITIES)}."
             )
 
-        raw_max = args.get("max_findings")
-        if raw_max is None:
-            max_findings = _DEFAULT_MAX_FINDINGS
-        elif isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
-            raise ValueError("Parameter 'max_findings' must be a positive integer.")
-        else:
-            max_findings = min(raw_max, _MAX_FINDINGS_LIMIT)
+        max_findings = _validate_int_range(
+            args.get("max_findings"),
+            "max_findings",
+            default=_DEFAULT_MAX_FINDINGS,
+            minimum=1,
+            maximum=_MAX_FINDINGS_LIMIT,
+        )
 
-        ws = ingest_target([target], include_tests=include_tests)
+        ws = ingest_target(
+            [target], include_tests=include_tests, ancestor_boundary=self.root
+        )
         try:
             report, ir = run_security_audit(ws, allow_model_input=False)
             proposal = build_fv_proposal(report, ir)
@@ -1062,7 +1317,11 @@ class MCPServer:
             readiness = report.get("readiness")
             if not isinstance(readiness, dict):
                 readiness = {}
-            target_info = report.get("target") or {}
+            target_info = dict(report.get("target") or {})
+            if ws.source_kind == "local_files" and not is_github_url(target):
+                tp = Path(target)
+                target_info["name"] = tp.name
+                target_info["origin"] = str(tp)
             prog_summary = report.get("program_summary") or {}
 
             return {
@@ -1124,35 +1383,78 @@ class MCPServer:
             ws.cleanup()
 
     def _tool_graph(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        _reject_unknown_args(args, ("path", "include_tests"))
+        _reject_unknown_args(
+            args, ("path", "include_tests", "summary_only", "max_items", "file")
+        )
         target = self._resolve_target_path(args.get("path"))
         include_tests = _validate_bool(args.get("include_tests"), "include_tests", False)
+        summary_only = _validate_bool(args.get("summary_only"), "summary_only", False)
+        max_items = _validate_int_range(
+            args.get("max_items"),
+            "max_items",
+            default=_DEFAULT_GRAPH_MAX_ITEMS,
+            minimum=1,
+            maximum=_MAX_GRAPH_ITEMS_LIMIT,
+        )
+        file_filter = _validate_optional_str(args.get("file"), "file")
 
-        ws = ingest_target([target], include_tests=include_tests)
+        ws = ingest_target(
+            [target], include_tests=include_tests, ancestor_boundary=self.root
+        )
         try:
             report, _ir = run_security_audit(ws, allow_model_input=False)
-            graph = report.get("workspace_graph")
-            if isinstance(graph, dict):
-                return graph
-            return {
-                "format": "leancat.workspace-graph.v1",
-                "files_indexed": 0,
-                "multi_file": False,
-                "modules": [],
-                "helper_functions": [],
-                "cross_file_edges": [],
-                "shared_state_accounts": [],
-                "pda_namespaces": [],
-                "helper_checks_propagated": 0,
-            }
+            raw_graph = report.get("workspace_graph")
+            if isinstance(raw_graph, dict):
+                base_graph: Dict[str, Any] = dict(raw_graph)
+            else:
+                base_graph = {
+                    "format": "leancat.workspace-graph.v1",
+                    "files_indexed": 0,
+                    "multi_file": False,
+                    "modules": [],
+                    "helper_functions": [],
+                    "cross_file_edges": [],
+                    "shared_state_accounts": [],
+                    "pda_namespaces": [],
+                    "helper_checks_propagated": 0,
+                }
+
+            total_counts: Dict[str, int] = {}
+            truncated: Dict[str, bool] = {}
+            for key in _GRAPH_LIST_KEYS:
+                items = list(base_graph.get(key) or [])
+                if file_filter is not None:
+                    items = [
+                        item for item in items if _graph_item_matches_file(item, file_filter)
+                    ]
+                total_counts[key] = len(items)
+                if summary_only:
+                    returned_items: List[Any] = []
+                else:
+                    returned_items = items[:max_items]
+                base_graph[key] = returned_items
+                truncated[key] = len(items) > len(returned_items)
+
+            base_graph["total_counts"] = total_counts
+            base_graph["truncated"] = truncated
+            return base_graph
         finally:
             ws.cleanup()
 
     def _tool_poc(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        _reject_unknown_args(args, ("path", "finding_ids", "harness", "include_tests"))
+        _reject_unknown_args(
+            args, ("path", "finding_ids", "harness", "include_tests", "max_pocs")
+        )
         target = self._resolve_target_path(args.get("path"))
         include_tests = _validate_bool(args.get("include_tests"), "include_tests", False)
         finding_ids = _validate_str_list(args.get("finding_ids"), "finding_ids")
+        max_pocs = _validate_int_range(
+            args.get("max_pocs"),
+            "max_pocs",
+            default=_DEFAULT_MAX_POCS,
+            minimum=1,
+            maximum=_MAX_POCS_LIMIT,
+        )
 
         raw_harness = args.get("harness")
         if raw_harness is None:
@@ -1164,14 +1466,28 @@ class MCPServer:
                 f"Parameter 'harness' must be one of: {', '.join(SUPPORTED_HARNESSES)}."
             )
 
-        ws = ingest_target([target], include_tests=include_tests)
+        ws = ingest_target(
+            [target], include_tests=include_tests, ancestor_boundary=self.root
+        )
         try:
             report, _ir = run_security_audit(ws, allow_model_input=False)
-            return generate_poc_suite(
+            suite = generate_poc_suite(
                 report,
                 finding_ids=finding_ids,
                 harness=harness,
             )
+            all_pocs = list(suite.get("pocs") or [])
+            total_pocs = len(all_pocs)
+            returned_pocs = all_pocs[:max_pocs]
+            result = dict(suite)
+            if ws.source_kind == "local_files" and not is_github_url(target):
+                result["target"] = Path(target).name
+            result["pocs"] = returned_pocs
+            result["poc_count"] = len(returned_pocs)
+            result["total_pocs"] = total_pocs
+            result["pocs_returned"] = len(returned_pocs)
+            result["pocs_truncated"] = total_pocs > len(returned_pocs)
+            return result
         finally:
             ws.cleanup()
 
@@ -1180,7 +1496,9 @@ class MCPServer:
         target = self._resolve_target_path(args.get("path"))
         include_tests = _validate_bool(args.get("include_tests"), "include_tests", False)
 
-        ws = ingest_target([target], include_tests=include_tests)
+        ws = ingest_target(
+            [target], include_tests=include_tests, ancestor_boundary=self.root
+        )
         try:
             ir = parse_program_ir(ws.rust_files, ws.cargo_manifests)
             parsed = parse_leancat_contracts(ir)
@@ -1195,11 +1513,7 @@ class MCPServer:
                 enriched.append(entry)
             return {
                 "format": "leancat.contracts.v1",
-                "target": {
-                    "name": ws.name,
-                    "origin": ws.origin,
-                    "source_kind": ws.source_kind,
-                },
+                "target": self._target_metadata(ws, target),
                 "count": len(enriched),
                 "contracts": enriched,
             }
@@ -1215,7 +1529,9 @@ class MCPServer:
         only_theorems = _validate_str_list(args.get("only_theorems"), "only_theorems")
         candidate_ids = _validate_str_list(args.get("candidate_ids"), "candidate_ids")
 
-        ws = ingest_target([target], include_tests=include_tests)
+        ws = ingest_target(
+            [target], include_tests=include_tests, ancestor_boundary=self.root
+        )
         try:
             report, ir = run_security_audit(ws, allow_model_input=False)
             proposal = build_fv_proposal(report, ir)
@@ -1234,7 +1550,12 @@ class MCPServer:
                 verdict_out=None,
             )
             payload = dict(result)
-            payload["target"] = report.get("target", {})
+            target_info = dict(report.get("target") or {})
+            if ws.source_kind == "local_files" and not is_github_url(target):
+                tp = Path(target)
+                target_info["name"] = tp.name
+                target_info["origin"] = str(tp)
+            payload["target"] = target_info
             payload["approved_candidates"] = list(approval["approved_candidates"])
             return payload
         finally:
@@ -1242,11 +1563,44 @@ class MCPServer:
 
     def _tool_aeneas(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _reject_unknown_args(
-            args, ("path", "extracted_lean_dir", "verify_impl", "include_tests")
+            args,
+            (
+                "path",
+                "extracted_lean_dir",
+                "verify_impl",
+                "include_tests",
+                "summary_only",
+                "max_functions",
+                "status_filter",
+                "file",
+            ),
         )
         target = self._resolve_target_path(args.get("path"))
         include_tests = _validate_bool(args.get("include_tests"), "include_tests", False)
         verify_impl = _validate_bool(args.get("verify_impl"), "verify_impl", False)
+        summary_only = _validate_bool(args.get("summary_only"), "summary_only", False)
+        max_functions = _validate_int_range(
+            args.get("max_functions"),
+            "max_functions",
+            default=_DEFAULT_AENEAS_MAX_FUNCTIONS,
+            minimum=1,
+            maximum=_MAX_AENEAS_FUNCTIONS_LIMIT,
+        )
+
+        raw_status = args.get("status_filter")
+        if raw_status is None:
+            status_filter = "all"
+        elif (
+            isinstance(raw_status, str)
+            and raw_status.strip().lower() in _VALID_AENEAS_STATUSES
+        ):
+            status_filter = raw_status.strip().lower()
+        else:
+            raise ValueError(
+                f"Parameter 'status_filter' must be one of: {', '.join(_VALID_AENEAS_STATUSES)}."
+            )
+
+        file_filter = _validate_optional_str(args.get("file"), "file")
 
         resolved_extracted: Optional[Path] = None
         if args.get("extracted_lean_dir") is not None:
@@ -1263,10 +1617,73 @@ class MCPServer:
             )
             resolved_extracted = Path(extracted_str)
 
-        ws = ingest_target([target], include_tests=include_tests)
+        ws = ingest_target(
+            [target], include_tests=include_tests, ancestor_boundary=self.root
+        )
         try:
             ir = parse_program_ir(ws.rust_files, ws.cargo_manifests)
-            readiness = analyze_aeneas_readiness(ir)
+            raw_readiness = analyze_aeneas_readiness(ir)
+            readiness = dict(raw_readiness)
+
+            ready_list = list(raw_readiness.get("ready_functions") or [])
+            refactor_list = list(raw_readiness.get("refactor_candidates") or [])
+            incompat_list = list(raw_readiness.get("incompatible_functions") or [])
+
+            if file_filter is not None:
+                ready_list = [
+                    fn
+                    for fn in ready_list
+                    if isinstance(fn, dict)
+                    and isinstance(fn.get("file"), str)
+                    and file_filter in fn["file"]
+                ]
+                refactor_list = [
+                    fn
+                    for fn in refactor_list
+                    if isinstance(fn, dict)
+                    and isinstance(fn.get("file"), str)
+                    and file_filter in fn["file"]
+                ]
+                incompat_list = [
+                    fn
+                    for fn in incompat_list
+                    if isinstance(fn, dict)
+                    and isinstance(fn.get("file"), str)
+                    and file_filter in fn["file"]
+                ]
+
+            if status_filter == "ready":
+                refactor_list = []
+                incompat_list = []
+            elif status_filter == "refactorable":
+                ready_list = []
+                incompat_list = []
+            elif status_filter == "incompatible":
+                ready_list = []
+                refactor_list = []
+
+            matching_total = len(ready_list) + len(refactor_list) + len(incompat_list)
+            if summary_only:
+                ready_out: List[Dict[str, Any]] = []
+                refactor_out: List[Dict[str, Any]] = []
+                incompat_out: List[Dict[str, Any]] = []
+            else:
+                remaining = max_functions
+                ready_out = ready_list[:remaining]
+                remaining -= len(ready_out)
+                refactor_out = refactor_list[:remaining]
+                remaining -= len(refactor_out)
+                incompat_out = incompat_list[:remaining]
+
+            functions_returned = len(ready_out) + len(refactor_out) + len(incompat_out)
+            readiness["ready_functions"] = ready_out
+            readiness["refactor_candidates"] = refactor_out
+            readiness["incompatible_functions"] = incompat_out
+            readiness["total_functions"] = int(raw_readiness.get("total_functions", 0) or 0)
+            readiness["functions_returned"] = functions_returned
+            readiness["functions_truncated"] = matching_total > functions_returned
+            readiness["status_filter"] = status_filter
+
             toolchain = detect_aeneas_toolchain()
 
             impl_verify_result: Optional[Dict[str, Any]] = None
@@ -1282,11 +1699,7 @@ class MCPServer:
 
             return {
                 "format": "leancat.aeneas.v1",
-                "target": {
-                    "name": ws.name,
-                    "origin": ws.origin,
-                    "source_kind": ws.source_kind,
-                },
+                "target": self._target_metadata(ws, target),
                 "toolchain": toolchain,
                 "readiness": readiness,
                 "implementation_verification": impl_verify_result,
@@ -1343,7 +1756,8 @@ def render_mcp_client_config(
     client: str,
     *,
     command: str = "leancat",
-    root: Optional[Path] = None,
+    root: Optional[Union[Path, str]] = None,
+    allow_remote: bool = False,
 ) -> str:
     """Render a copy-pasteable MCP client configuration snippet for supported coding agents."""
     if not isinstance(client, str) or not client.strip():
@@ -1361,23 +1775,28 @@ def render_mcp_client_config(
 
     args: List[str] = ["mcp"]
     if root is not None:
-        resolved_root = str(Path(root).expanduser().resolve(strict=False))
+        if isinstance(root, str):
+            if not root.strip() or _CONTROL_CHAR_RE.search(root):
+                raise ValueError(
+                    "MCP workspace root must be a non-empty directory path."
+                )
+            raw_root_str = root.strip()
+        else:
+            raw_root_str = str(root)
+            if not raw_root_str.strip() or _CONTROL_CHAR_RE.search(raw_root_str):
+                raise ValueError(
+                    "MCP workspace root must be a non-empty directory path."
+                )
+        resolved_root = str(Path(raw_root_str).expanduser().resolve(strict=False))
         args.extend(["--root", resolved_root])
+
+    if allow_remote:
+        args.append("--allow-remote")
 
     mcp_json = json.dumps(
         {"mcpServers": {"leancat": {"command": cmd, "args": args}}},
         indent=2,
     )
-
-    if normalized == "claude":
-        cli_parts = ["claude", "mcp", "add", "leancat", "--", cmd, *args]
-        cli_line = " ".join(shlex.quote(part) for part in cli_parts)
-        return (
-            "# Claude Code CLI:\n"
-            f"{cli_line}\n\n"
-            "# Or add to .mcp.json:\n"
-            f"{mcp_json}\n"
-        )
 
     if normalized == "codex":
         toml_args = ", ".join(json.dumps(item) for item in args)
@@ -1388,7 +1807,7 @@ def render_mcp_client_config(
             f"args = [{toml_args}]\n"
         )
 
-    # cursor (.cursor/mcp.json), antigravity (mcp_config.json), generic (mcpServers JSON)
+    # claude (.mcp.json), cursor (.cursor/mcp.json), antigravity (mcp_config.json), generic (mcpServers JSON)
     return f"{mcp_json}\n"
 
 
@@ -1398,7 +1817,7 @@ def render_mcp_client_config(
 
 
 def serve_mcp_stdio(
-    root: Optional[Path] = None,
+    root: Optional[Union[Path, str]] = None,
     allow_remote: bool = False,
     stdin: Optional[BinaryIO] = None,
     stdout: Optional[BinaryIO] = None,
@@ -1408,21 +1827,28 @@ def serve_mcp_stdio(
     in_stream: BinaryIO = stdin if stdin is not None else sys.stdin.buffer
     out_stream: BinaryIO = stdout if stdout is not None else sys.stdout.buffer
     last_framing = "ndjson"
+    session_framing: Optional[str] = None
 
     while True:
         try:
             msg, framing = read_mcp_message(in_stream)
         except MCPFramingError as exc:
-            active_framing = exc.framing or last_framing
+            if session_framing == "content-length":
+                active_framing = "content-length"
+            else:
+                active_framing = exc.framing or last_framing
+                if exc.framing == "content-length":
+                    session_framing = "content-length"
             err_resp = _jsonrpc_error(None, exc.code, exc.message)
             write_mcp_message(out_stream, err_resp, framing=active_framing)
             continue
 
-        if msg is None:
+        if framing is None:
             break
 
-        if framing is not None:
-            last_framing = framing
+        if framing == "content-length":
+            session_framing = "content-length"
+        last_framing = session_framing or framing
 
         # Guard stdout during tool execution so accidental prints never corrupt JSON-RPC frames
         with contextlib.redirect_stdout(sys.stderr):

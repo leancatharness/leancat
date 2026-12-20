@@ -535,6 +535,7 @@ def discover_solana_workspace(
     source_paths: Sequence[str] = (),
     include_tests: bool = False,
     temp_dir: Optional[Path] = None,
+    ancestor_boundary: Optional[Path] = None,
 ) -> AuditWorkspace:
     """Discover Rust sources, Cargo/Anchor manifests, and optional specs safely."""
     resolved = root.resolve(strict=True)
@@ -593,7 +594,10 @@ def discover_solana_workspace(
             is_ws, _, _ = _parse_workspace_members(root_cargo)
             if is_ws:
                 return
-        boundary = (temp_dir / "repo") if (temp_dir is not None and (temp_dir / "repo").is_dir()) else None
+        if ancestor_boundary is not None:
+            boundary: Optional[Path] = Path(ancestor_boundary)
+        else:
+            boundary = (temp_dir / "repo") if (temp_dir is not None and (temp_dir / "repo").is_dir()) else None
         found = _find_ancestor_workspace_cargo(resolved, boundary=boundary)
         if found is not None:
             anc_path, anc_text = found
@@ -729,6 +733,7 @@ def ingest_target(
     spec_paths: Sequence[str] = (),
     source_paths: Sequence[str] = (),
     include_tests: bool = False,
+    ancestor_boundary: Optional[Path] = None,
 ) -> AuditWorkspace:
     """Ingest a GitHub URL, a local directory, or one or more local .rs/.md files."""
     if not targets:
@@ -749,6 +754,7 @@ def ingest_target(
                 source_paths=source_paths,
                 include_tests=include_tests,
                 temp_dir=tmp_root,
+                ancestor_boundary=ancestor_boundary,
             )
         except Exception:
             if tmp_root is not None:
@@ -780,6 +786,7 @@ def ingest_target(
             spec_paths=spec_paths,
             source_paths=source_paths,
             include_tests=include_tests,
+            ancestor_boundary=ancestor_boundary,
         )
 
     # Individual files uploaded/passed directly on the CLI
@@ -805,4 +812,5 @@ def ingest_target(
         spec_paths=sp_rels,
         source_paths=rs_rels,
         include_tests=include_tests,
+        ancestor_boundary=ancestor_boundary,
     )

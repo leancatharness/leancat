@@ -300,19 +300,21 @@ Run LEAN CAT as a zero-dependency, read-only **Model Context Protocol (MCP)** JS
 
 - **8 Read-Only MCP Tools** (`readOnlyHint: true`, `destructiveHint: false`):
   - `leancat_audit` — Deterministic Solana Rust / Lean 4 audit, readiness grade, workspace graph summary, matched exploits, and FV triage.
-  - `leancat_graph` — Cross-file call graph, shared-state writers/readers, PDA namespaces, and propagated helper guards (`leancat.workspace-graph.v1`).
-  - `leancat_poc` — Offline LiteSVM, Anchor, or `solana-program-test` exploit PoC harnesses generated in memory (`leancat.poc.v1`).
+  - `leancat_graph` — Cross-file call graph, shared-state writers/readers, PDA namespaces, and propagated helper guards (`leancat.workspace-graph.v1`; LLM context-budget bounds via `summary_only`, `max_items`, and `file` filter).
+  - `leancat_poc` — Offline LiteSVM, Anchor, or `solana-program-test` exploit PoC harnesses generated in memory (`leancat.poc.v1`; bounded via `max_pocs`).
   - `leancat_contracts` — Inline `/// @leancat` contract parser and compiled Lean 4 theorem signatures (`leancat.contracts.v1`).
   - `leancat_verify` — Live Lean 4 verification (`lean -DwarningAsError=true`, `0 sorryAx`) in an ephemeral temp directory with full `.verdict.axioms` trust receipt.
-  - `leancat_aeneas` — Charon + Aeneas readiness, functional-core refactor hints, and optional `verify_impl` implementation proofs (`leancat.aeneas.v1`).
+  - `leancat_aeneas` — Charon + Aeneas readiness, functional-core refactor hints, and optional `verify_impl` implementation proofs (`leancat.aeneas.v1`; LLM context-budget bounds via `summary_only`, `max_functions`, `status_filter`, and `file` filter).
   - `leancat_exploits` — Search or list the 12 historic Solana exploit playbooks (`leancat.exploits.v1`).
   - `leancat_doctor` — LEAN CAT version, Lean 4 / Aeneas toolchain status, and strictly masked BYOK configuration (never exposes raw API keys).
 - **12 Exploit Resources & 2 Workflow Prompts**: Exposes every historic Solana post-mortem playbook as `leancat://exploits/<playbook_id>` (e.g., `leancat://exploits/EXP-WORMHOLE`) plus guided `solana-audit-workflow` and `solana-pr-security-review` prompts.
-- **Workspace Jail & Safe Defaults**: Pass `--root <dir>` to confine all local file access (blocking `../` traversal and symlink escapes). Remote GitHub URLs are disabled by default unless `--allow-remote` is explicitly passed.
+- **Workspace Jail & Safe Defaults**: Pass `--root <dir>` to confine all local file access (blocking `../` traversal, symlink escapes, and ancestor `Cargo.toml` reads outside the jail). Remote GitHub URLs are disabled by default unless `--allow-remote` is explicitly passed.
 
 ```sh
 # Print ready-to-paste MCP client configuration snippets
-./leancat mcp --print-config claude
+# `claude`, `cursor`, `antigravity`, and `generic` output pure valid JSON (supporting --root and --allow-remote)
+./leancat mcp --print-config claude > .mcp.json
+./leancat mcp --print-config claude --root /path/to/solana-repo --allow-remote > .mcp.json
 ./leancat mcp --print-config cursor --root /path/to/solana-repo
 ./leancat mcp --print-config codex --root /path/to/solana-repo
 ./leancat mcp --print-config antigravity --root /path/to/solana-repo
