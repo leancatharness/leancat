@@ -393,7 +393,7 @@ def generate_github_workflow(
     q_fail_on = json.dumps(normalized_fail_on)
     q_sarif = json.dumps(clean_sarif)
 
-    return f"""name: LEAN CAT Solana Security & Lean 4 Audit
+    return f"""name: LEAN CAT Security & Lean 4 Audit
 
 on:
   push:
@@ -419,36 +419,72 @@ jobs:
           python-version: "3.11"
 
       - name: Install LEAN CAT
-        run: python3 -m pip install --upgrade "git+https://github.com/leancatharness/leancat.git"
+        run: python3 -I -m pip install --upgrade "git+https://github.com/leancatharness/leancat.git"
 
       - name: Run LEAN CAT CI Gate
-        id: leancat
-        continue-on-error: true
+        id: audit
         env:
           LEANCAT_TARGET: {q_target}
           LEANCAT_FAIL_ON: {q_fail_on}
           LEANCAT_SARIF_PATH: {q_sarif}
         run: |
-          mkdir -p .leancat-ci
-          leancat ci "$LEANCAT_TARGET" \\
+          set -euo pipefail
+          if [ -L .leancat-ci ]; then
+            echo "::error::Refusing to use symlinked .leancat-ci directory." >&2
+            printf 'exit_code=2\\nci-exit-code=2\\nsarif_ready=false\\n' >> "$GITHUB_OUTPUT"
+            exit 2
+          fi
+          mkdir -p -- .leancat-ci
+          set +e
+          leancat ci \\
             --fail-on "$LEANCAT_FAIL_ON" \\
             --out-dir .leancat-ci \\
             --sarif "$LEANCAT_SARIF_PATH" \\
-            --pr-comment .leancat-ci/pr-comment.md
+            --pr-comment .leancat-ci/pr-comment.md \\
+            -- "$LEANCAT_TARGET"
+          rc=$?
+          set -e
+          printf 'exit_code=%s\\n' "$rc" >> "$GITHUB_OUTPUT"
+          printf 'ci-exit-code=%s\\n' "$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" -ne 2 ] && [ ! -L .leancat-ci ] && [ ! -L .leancat-ci/report.sarif ] && [ ! -L "$LEANCAT_SARIF_PATH" ] && [ -f "$LEANCAT_SARIF_PATH" ]; then
+            printf 'sarif_ready=true\\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'sarif_ready=false\\n' >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::LEAN CAT CI exited with configuration or I/O error (code 2)." >&2
+            exit 2
+          fi
 
       - name: Upload SARIF to GitHub Code Scanning
-        if: always() && hashFiles('{clean_sarif}') != ''
+        if: always() && steps.audit.outputs.exit_code != '2' && steps.audit.outputs.sarif_ready == 'true' && hashFiles('{clean_sarif}') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: {q_sarif}
 
       - name: Post or Update PR Comment
-        if: always() && github.event_name == 'pull_request' && hashFiles('.leancat-ci/pr-comment.md') != ''
+        if: always() && github.event_name == 'pull_request' && steps.audit.outputs.exit_code != '2' && steps.audit.outputs.exit_code != '' && hashFiles('.leancat-ci/pr-comment.md') != ''
+        env:
+          LEANCAT_EXIT_CODE: ${{{{ steps.audit.outputs.exit_code }}}}
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const body = fs.readFileSync('.leancat-ci/pr-comment.md', 'utf8');
+            if (process.env.LEANCAT_EXIT_CODE === '2' || !process.env.LEANCAT_EXIT_CODE) {{
+              core.info('Skipping PR comment because LEAN CAT CI exited with error code 2.');
+              return;
+            }}
+            if (fs.lstatSync('.leancat-ci').isSymbolicLink()) {{
+              core.setFailed('Refusing to read PR comment from symlinked .leancat-ci directory.');
+              return;
+            }}
+            const p = '.leancat-ci/pr-comment.md';
+            const st = fs.lstatSync(p);
+            if (st.isSymbolicLink() || !st.isFile()) {{
+              core.setFailed('Refusing to read non-regular or symlinked PR comment file: ' + p);
+              return;
+            }}
+            const body = fs.readFileSync(p, 'utf8');
             const marker = '## LEAN CAT CI Gate';
             const {{ data: comments }} = await github.rest.issues.listComments({{
               owner: context.repo.owner,
@@ -475,8 +511,13 @@ jobs:
             }}
 
       - name: Enforce LEAN CAT CI Gate Verdict
-        if: steps.leancat.outcome == 'failure'
-        run: exit 1
+        if: steps.audit.outputs.exit_code != '0'
+        env:
+          LEANCAT_EXIT_CODE: ${{{{ steps.audit.outputs.exit_code }}}}
+        run: |
+          code="${{LEANCAT_EXIT_CODE:-1}}"
+          echo "::error::LEAN CAT CI gate failed with exit code ${{code}}." >&2
+          exit "${{code}}"
 """
 
 

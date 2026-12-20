@@ -11,6 +11,7 @@ from leancat.analyze.rattle_parser import (
     RattleIR,
     RattleProgram,
 )
+from leancat.common import safe_parse_int
 
 RATTLE_TEMPLATES = frozenset({"rattle_contract_proof", "rattle_vuln_counterexample"})
 
@@ -97,7 +98,9 @@ def _nonneg_int(spec: Dict[str, Any], key: str, default: int) -> int:
         return default
     if isinstance(raw, bool):
         raise ValueError(f"invalid boolean for model_spec.{key}: {raw!r}")
-    val = int(raw)
+    val = safe_parse_int(raw)
+    if val is None:
+        raise ValueError(f"invalid or oversized integer for model_spec.{key}: {raw!r}")
     if val < 0:
         raise ValueError(f"invalid negative integer for model_spec.{key}: {val}")
     return val
@@ -157,12 +160,14 @@ def _extract_magic_tag(fn: RattleFn) -> int:
     for src in (req_t, body):
         m = re.search(r"\bstate\s*\[\s*0\s*\]\s*(?:==|!=)\s*(\d+)\b", src)
         if m:
-            v = int(m.group(1))
-            if v > 0:
+            v = safe_parse_int(m.group(1))
+            if v is not None and v > 0:
                 return v
     m_ret = re.search(r"\[\s*(\d+)\s*,", body)
-    if m_ret and int(m_ret.group(1)) > 0:
-        return int(m_ret.group(1))
+    if m_ret:
+        v_ret = safe_parse_int(m_ret.group(1))
+        if v_ret is not None and v_ret > 0:
+            return v_ret
     return 42
 
 
@@ -179,31 +184,45 @@ def _extract_fee_bounds(fn: RattleFn) -> Dict[str, Any]:
 
     m_min = re.search(r"\b(?:amount|x|val)\s*>=\s*(\d+)\b", req_t)
     if m_min:
-        min_amount = int(m_min.group(1))
-    elif re.search(r"\b(?:amount|x|val)\s*>\s*(\d+)\b", req_t):
+        v_min = safe_parse_int(m_min.group(1))
+        if v_min is not None:
+            min_amount = v_min
+    else:
         m_gt = re.search(r"\b(?:amount|x|val)\s*>\s*(\d+)\b", req_t)
         if m_gt:
-            min_amount = int(m_gt.group(1)) + 1
+            v_gt = safe_parse_int(m_gt.group(1))
+            if v_gt is not None:
+                min_amount = v_gt + 1
 
     m_max = re.search(r"\b(?:amount|x|val)\s*<=\s*(\d+)\b", req_t)
     if m_max:
-        max_amount = int(m_max.group(1))
+        v_max = safe_parse_int(m_max.group(1))
+        if v_max is not None:
+            max_amount = v_max
     else:
         m_guard_max = re.search(r"\b(?:amount|x|val)\s*>\s*(\d+)\b", body)
         if m_guard_max:
-            max_amount = int(m_guard_max.group(1))
+            v_gmax = safe_parse_int(m_guard_max.group(1))
+            if v_gmax is not None:
+                max_amount = v_gmax
 
     m_bps = re.search(r"\b(?:fee_bps|bps|y|rate)\s*<=\s*(\d+)\b", req_t)
     if m_bps:
-        max_fee_bps = int(m_bps.group(1))
+        v_bps = safe_parse_int(m_bps.group(1))
+        if v_bps is not None:
+            max_fee_bps = v_bps
     else:
         m_bps_b = re.search(r"\b(?:fee_bps|bps|y|rate)\s*>\s*(\d+)\b", body)
         if m_bps_b:
-            max_fee_bps = int(m_bps_b.group(1))
+            v_bps_b = safe_parse_int(m_bps_b.group(1))
+            if v_bps_b is not None:
+                max_fee_bps = v_bps_b
 
     m_scale = re.search(r"/\s*(10000|1000|1000000|1000000000)\b", combined)
     if m_scale:
-        scale = int(m_scale.group(1))
+        v_scale = safe_parse_int(m_scale.group(1))
+        if v_scale is not None:
+            scale = v_scale
 
     ensures_positive = bool(re.search(r"\bresult\s*>\s*0\b|\bresult\s*>=\s*1\b", ens_t))
     has_haircut_share = bool(
@@ -233,15 +252,21 @@ def _extract_vacuous_bounds(fn: Optional[RattleFn]) -> Tuple[int, int]:
     lows: Dict[str, int] = {}
     highs: Dict[str, int] = {}
     for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*>\s*(\d+)\b", req_t):
-        lows[m.group(1)] = max(lows.get(m.group(1), 0), int(m.group(2)))
+        v = safe_parse_int(m.group(2))
+        if v is not None:
+            lows[m.group(1)] = max(lows.get(m.group(1), 0), v)
     for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*>=\s*(\d+)\b", req_t):
-        lows[m.group(1)] = max(lows.get(m.group(1), 0), int(m.group(2)))
+        v = safe_parse_int(m.group(2))
+        if v is not None:
+            lows[m.group(1)] = max(lows.get(m.group(1), 0), v)
     for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*<\s*(\d+)\b", req_t):
-        v = int(m.group(2))
-        highs[m.group(1)] = min(highs[m.group(1)], v) if m.group(1) in highs else v
+        v = safe_parse_int(m.group(2))
+        if v is not None:
+            highs[m.group(1)] = min(highs[m.group(1)], v) if m.group(1) in highs else v
     for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*<=\s*(\d+)\b", req_t):
-        v = int(m.group(2))
-        highs[m.group(1)] = min(highs[m.group(1)], v) if m.group(1) in highs else v
+        v = safe_parse_int(m.group(2))
+        if v is not None:
+            highs[m.group(1)] = min(highs[m.group(1)], v) if m.group(1) in highs else v
 
     for var, lo in lows.items():
         if var in highs and lo >= highs[var]:
@@ -307,8 +332,10 @@ def _detect_rattle_contract_profile(
         magic_tag = _extract_magic_tag(fn)
         max_bound = 10000
         m_cap = re.search(r"\b(?:v|x|state\s*\[\s*1\s*\])\s*(?:<=|>)\s*(\d+)\b", f"{req_t}\n{body}")
-        if m_cap and int(m_cap.group(1)) >= 10:
-            max_bound = int(m_cap.group(1))
+        if m_cap:
+            v_cap = safe_parse_int(m_cap.group(1))
+            if v_cap is not None and v_cap >= 10:
+                max_bound = v_cap
         return (
             "rattle_checked_state_kernel",
             {
@@ -374,7 +401,8 @@ def _contract_summary_strings(
             f"theorem {ident}_enforces_account_boundary (s s' : EntrypointState) (amt : Nat) : s.signed = true ∧ s.owner = s.programId ∧ s.writable = true ∧ s.pdaMatch = true",
         )
     if profile == "rattle_checked_state_kernel":
-        tag = int(spec.get("magic_tag", 42))
+        tag_v = safe_parse_int(spec.get("magic_tag", 42))
+        tag = 42 if tag_v is None else tag_v
         return (
             f"Rattle checked state-kernel tag preservation (`{tag}`) & overflow-free proof for `{fn_raw}`",
             (
@@ -385,8 +413,10 @@ def _contract_summary_strings(
             f"theorem {ident}_preserves_tag (s s' : KernelState) (op x : Nat) : s.tag = {tag} → s'.tag = {tag}",
         )
     if profile == "rattle_fee_bps":
-        scale = int(spec.get("scale", 10000))
-        max_bps = int(spec.get("max_fee_bps", 1000))
+        scale_v = safe_parse_int(spec.get("scale", 10000))
+        scale = 10000 if scale_v is None else scale_v
+        max_bps_v = safe_parse_int(spec.get("max_fee_bps", 1000))
+        max_bps = 1000 if max_bps_v is None else max_bps_v
         return (
             f"Rattle fee/bps arithmetic bounds & `#[total]` progress proof for `{fn_raw}`",
             (
@@ -396,8 +426,10 @@ def _contract_summary_strings(
             "Machine-checks Rattle fee/bps arithmetic safety and non-vacuous `#[total]` progress in Lean 4 with zero `sorryAx`.",
             f"theorem {ident}_fee_bounded_and_safe (amount feeBps out : Nat) : out ≤ amount ∧ out ≤ U64_MAX",
         )
-    lo = int(spec.get("min_val", 1))
-    hi = int(spec.get("max_val", 1000000))
+    lo_v = safe_parse_int(spec.get("min_val", 1))
+    lo = 1 if lo_v is None else lo_v
+    hi_v = safe_parse_int(spec.get("max_val", 1000000))
+    hi = 1000000 if hi_v is None else hi_v
     return (
         f"Rattle `#[total]` bounded contract & liveness proof for `{fn_raw}`",
         (
@@ -562,7 +594,8 @@ def build_rattle_fv_candidates(
             model_spec["has_div_before_mul"] = has_dbm
             model_spec["has_underflow"] = has_underflow or not has_dbm
             m_const = re.search(r"(\d+)\s*-\s*[A-Za-z_]", body)
-            model_spec["sub_const"] = int(m_const.group(1)) if m_const else 10000
+            sub_const_v = safe_parse_int(m_const.group(1)) if m_const else None
+            model_spec["sub_const"] = sub_const_v if (sub_const_v is not None and sub_const_v > 0) else 10000
         elif rule_id == "RAT-005":
             holes_cnt = sum(max(1, r.holes_count) for r in rattle_ir.receipts if r.has_holes)
             holes_cnt += sum(1 for e in rattle_ir.escapes if e.kind in {"admit", "sorry", "allow_holes", "holes"})

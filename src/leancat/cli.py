@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import getpass
 import json
 import os
@@ -14,6 +13,7 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from leancat import __version__
 from leancat.analyze.rattle_parser import check_rattle_toolchain
 from leancat.analyze.rootbit_parser import check_rootbit_toolchain
 from leancat.analyze.rust_parser import parse_program_ir
@@ -28,8 +28,10 @@ from leancat.common import (
     fingerprint,
     read_json,
     read_regular_file_nosymlink,
+    sanitized_lean_env,
     session_home,
     write_json,
+    write_text_nosymlink,
 )
 from leancat.config import (
     CANONICAL_PROVIDERS,
@@ -106,23 +108,16 @@ def _strip_tty_controls(text: str) -> str:
 
 
 def _write_text_file(out_path: Path, content: str, *, overwrite: bool) -> None:
-    """Write UTF-8 text safely, rejecting symlink destinations and respecting overwrite."""
-    if out_path.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {out_path}")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
-    if overwrite:
-        flags |= os.O_TRUNC
-    else:
-        flags |= os.O_EXCL
-    try:
-        fd = os.open(out_path, flags, 0o666)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"refusing to write through symlink: {out_path}") from exc
-        raise
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(content)
+    """Write UTF-8 text safely, rejecting ancestor/leaf symlinks and non-regular files."""
+    write_text_nosymlink(out_path, content, overwrite=overwrite)
+
+
+def _cli_invocation_prefix() -> str:
+    """Return './leancat' when invoked from the repo wrapper/script, else 'leancat'."""
+    argv0 = str(sys.argv[0]) if sys.argv else ""
+    if argv0.endswith("leancat_cli.py") or argv0.startswith("./leancat"):
+        return "./leancat"
+    return "leancat"
 
 
 def _render_connect_confirmation(
@@ -210,8 +205,9 @@ def _render_config(view: View, cfg_view: Dict[str, Any]) -> None:
 
 
 def _attach_rootbit_doctor(report: Dict[str, Any]) -> Dict[str, Any]:
-    """Attach optional read-only Rootbit & Rattle toolchain diagnostics to a doctor report."""
+    """Attach version and optional read-only Rootbit & Rattle toolchain diagnostics to a doctor report."""
     enriched = dict(report)
+    enriched.setdefault("version", __version__)
     if "rootbit" not in enriched:
         try:
             enriched["rootbit"] = check_rootbit_toolchain()
@@ -241,6 +237,8 @@ def _attach_rootbit_doctor(report: Dict[str, Any]) -> Dict[str, Any]:
 def _render_doctor(view: View, report: Dict[str, Any]) -> None:
     view.write()
     view.para("LEAN CAT / DOCTOR", "blue", 2)
+    version = report.get("version") or __version__
+    view.para(f"Version: {version}", "white", 2)
     overall = "READY" if report.get("ok") else "NEEDS ATTENTION"
     overall_tone = "green" if report.get("ok") else "amber"
     llm_state = "ready" if report.get("llm_ready") else "static-only (no BYOK key or Codex CLI)"
@@ -2117,6 +2115,7 @@ def _run_audit_command(args: argparse.Namespace) -> int:
                 )
             view.write()
             view.para("WHAT TO DO NEXT", "blue", 2)
+            cli_cmd = _cli_invocation_prefix()
             target_str = " ".join(shlex.quote(str(t)) for t in args.targets)
             if args.out_dir is not None and proposal.get("candidates"):
                 view.para(
@@ -2125,14 +2124,14 @@ def _run_audit_command(args: argparse.Namespace) -> int:
                     2,
                 )
                 view.para(
-                    f"./leancat approve-fv {shlex.quote(str(args.out_dir / 'proposal.json'))} {target_str} "
+                    f"{cli_cmd} approve-fv {shlex.quote(str(args.out_dir / 'proposal.json'))} {target_str} "
                     f"--digest {proposal['proposal_sha256']} --out {shlex.quote(str(args.out_dir / 'approval.json'))}",
                     "gray",
                     4,
                 )
                 view.para("2. Run Lean 4 verification:", "white", 2)
                 view.para(
-                    f"./leancat verify {shlex.quote(str(args.out_dir / 'proposal.json'))} "
+                    f"{cli_cmd} verify {shlex.quote(str(args.out_dir / 'proposal.json'))} "
                     f"{shlex.quote(str(args.out_dir / 'approval.json'))} "
                     f"{target_str} --lean-out {shlex.quote(str(args.out_dir / 'Model.lean'))}",
                     "gray",
@@ -2140,12 +2139,12 @@ def _run_audit_command(args: argparse.Namespace) -> int:
                 )
             else:
                 view.para(
-                    f"Run interactively: ./leancat console --open {target_str}",
+                    f"Run interactively: {cli_cmd} console --open {target_str}",
                     "white",
                     2,
                 )
                 view.para(
-                    f"Save full dossier: ./leancat audit {target_str} --out-dir {shlex.quote(f'.leancat/{ws.name}')}",
+                    f"Save full dossier: {cli_cmd} audit {target_str} --out-dir {shlex.quote(f'.leancat/{ws.name}')}",
                     "gray",
                     2,
                 )
@@ -2594,7 +2593,13 @@ def _run_verify_command(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="leancat",
-        description="LEAN CAT — Solana Rust security audit & Lean 4 formal verification CLI agent.",
+        description="LEAN CAT — Solana Rust, Rootbit (.root), Rattle (.rt), and Lean 4 security audit & formal verification CLI agent.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -3159,7 +3164,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "and is only available from a source checkout"
                 )
             return subprocess.run(
-                ["sh", str(demo_script)], cwd=ROOT, timeout=60
+                ["sh", str(demo_script)],
+                cwd=ROOT,
+                env=sanitized_lean_env(),
+                timeout=60,
             ).returncode
         if args.command == "plan" and not args.allow_model_input:
             raise ValueError("no submission made; explicitly allow sending only the selected files to Codex")

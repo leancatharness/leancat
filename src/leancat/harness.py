@@ -63,13 +63,23 @@ _TOP_BOUNDARY_LINE_RE = re.compile(
 _LOCKED_DEF_KINDS = frozenset({"structure", "inductive", "class", "def", "abbrev", "opaque"})
 
 _REPAIR_FORBIDDEN: Tuple[Tuple[str, str], ...] = (
-    (r"#[ \t]*eval\b", "#eval command"),
-    (r"#[ \t]*reduce\b", "#reduce command"),
-    (r"#[ \t]*check\b", "#check command"),
-    (r"#[ \t]*print\b", "#print command"),
-    (r"#[ \t]*[A-Za-z_][A-Za-z0-9_]*!?", "hash command"),
+    (r"#\s*eval\b", "#eval command"),
+    (r"#\s*reduce\b", "#reduce command"),
+    (r"#\s*check\b", "#check command"),
+    (r"#\s*print\b", "#print command"),
+    (r"#\s*[A-Za-z_][A-Za-z0-9_]*!?", "hash command"),
     (r"\brun_cmd\b", "run_cmd command"),
+    (r"\brun_elab\b", "run_elab command"),
+    (r"\brun_meta\b", "run_meta command"),
     (r"\belab_rules\b", "elab_rules declaration"),
+    (r"\bcommand_elab\b", "command_elab declaration"),
+    (r"\bterm_elab\b", "term_elab declaration"),
+    (r"\btactic_elab\b", "tactic_elab declaration"),
+    (r"\bbuiltin_elab\b", "builtin_elab declaration"),
+    (r"\b(?:builtin_)?(?:term_|command_|tactic_)?elab\b", "elab declaration"),
+    (r"\bmacro_rules\b", "macro_rules declaration"),
+    (r"\bmacro\b", "macro declaration"),
+    (r"\bsyntax\b", "syntax declaration"),
     (r"\bdeclare_syntax_cat\b", "declare_syntax_cat declaration"),
     (r"\bimport\b", "import directive"),
     (r"\bvariable\b", "variable declaration"),
@@ -85,11 +95,10 @@ _REPAIR_FORBIDDEN: Tuple[Tuple[str, str], ...] = (
     (r"\bcsimp\b", "csimp override"),
     (r"\bpartial\b", "partial declaration"),
     (r"\bunsafe\b", "unsafe declaration"),
-    (r"\bmacro(?:_rules)?\b", "macro declaration"),
-    (r"\b(?:builtin_)?(?:term_|command_)?elab\b", "elab declaration"),
-    (r"\bsyntax\b", "syntax declaration"),
     (r"\b(?:notation|prefix|infixl?|infixr|postfix)\b", "notation override"),
-    (r"\b(?:builtin_)?initialize\b", "initialize hook"),
+    (r"\bbuiltin_initialize\b", "builtin_initialize hook"),
+    (r"\binitialize\b", "initialize hook"),
+    (r"\bIO\.", "IO namespace access"),
     (r"\bset_option\b", "set_option override"),
     (r"\bsorry\b", "sorry"),
     (r"\bsorryAx\b", "sorryAx"),
@@ -111,93 +120,8 @@ def _is_lean_ident_char(ch: str) -> bool:
 
 
 def _mask_lean_for_repair(code: str) -> str:
-    """Mask Lean 4 comments, strings, char literals ('\"', '\\''), and guillemets («...») safely."""
-    out: List[str] = []
-    n = len(code)
-    i = 0
-    while i < n:
-        ch = code[i]
-        # Line comment: -- ...
-        if ch == "-" and i + 1 < n and code[i + 1] == "-":
-            while i < n and code[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        # Nested block comment: /- ... -/
-        if ch == "/" and i + 1 < n and code[i + 1] == "-":
-            depth = 1
-            out.append(" ")
-            out.append(" ")
-            i += 2
-            while i < n and depth > 0:
-                if code[i] == "/" and i + 1 < n and code[i + 1] == "-":
-                    depth += 1
-                    out.append(" ")
-                    out.append(" ")
-                    i += 2
-                elif code[i] == "-" and i + 1 < n and code[i + 1] == "/":
-                    depth -= 1
-                    out.append(" ")
-                    out.append(" ")
-                    i += 2
-                else:
-                    out.append("\n" if code[i] == "\n" else " ")
-                    i += 1
-            continue
-        # Guillemet identifier: «...»
-        if ch == "«":
-            out.append(" ")
-            i += 1
-            while i < n and code[i] != "»":
-                out.append("\n" if code[i] == "\n" else " ")
-                i += 1
-            if i < n:
-                out.append(" ")
-                i += 1
-            continue
-        # String literal: "..."
-        if ch == '"':
-            out.append(" ")
-            i += 1
-            while i < n:
-                c = code[i]
-                if c == "\\" and i + 1 < n:
-                    out.append(" ")
-                    out.append("\n" if code[i + 1] == "\n" else " ")
-                    i += 2
-                    continue
-                out.append("\n" if c == "\n" else " ")
-                i += 1
-                if c == '"':
-                    break
-            continue
-        # Lean 4 char literal: 'c', '\"', '\'', '\xHH', '\uHHHH' (never after identifier char like v')
-        if ch == "'" and (i == 0 or not _is_lean_ident_char(code[i - 1])):
-            j = i + 1
-            matched_char_lit = False
-            if j < n and code[j] == "\\":
-                j += 1
-                if j < n:
-                    esc = code[j]
-                    if esc == "x" and j + 3 < n and code[j + 3] == "'":
-                        j += 4
-                        matched_char_lit = True
-                    elif esc == "u" and j + 5 < n and code[j + 5] == "'":
-                        j += 6
-                        matched_char_lit = True
-                    elif j + 1 < n and code[j + 1] == "'":
-                        j += 2
-                        matched_char_lit = True
-            elif j + 1 < n and code[j] not in ("\n", "\r", "'", "\\") and code[j + 1] == "'":
-                j += 2
-                matched_char_lit = True
-            if matched_char_lit:
-                out.extend(" " for _ in range(j - i))
-                i = j
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    """Mask Lean 4 comments, strings, raw strings, interpolated strings, char literals, and guillemets safely."""
+    return mask_lean_code(code)
 
 
 def _invoke_llm(

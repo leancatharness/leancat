@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -17,6 +18,8 @@ from leancat.common import (
     SKIP_DIRS,
     digest,
     read_regular_file_nosymlink,
+    safe_parse_int,
+    sanitized_lean_env,
 )
 from leancat.verify import (
     ALLOWED_AXIOMS,
@@ -99,10 +102,38 @@ def _sanitize_ident(raw: Any, default: str = "kernel") -> str:
 def _nonneg_int(val: Any, name: str) -> int:
     if isinstance(val, bool):
         raise ValueError(f"invalid boolean for {name}: {val!r}")
-    out = int(val)
+    out = safe_parse_int(val)
+    if out is None:
+        raise ValueError(f"invalid or oversized integer for {name}: {val!r}")
     if out < 0:
         raise ValueError(f"invalid negative integer for {name}: {out}")
     return out
+
+
+def _has_unsafe_filename_chars(name: str) -> bool:
+    """Return True if a path/filename contains ASCII control chars, newlines, or Unicode Cc/Cf (bidi)."""
+    return bool(_CONTROL_CHAR_RE.search(name)) or any(
+        unicodedata.category(ch) in ("Cc", "Cf") for ch in name
+    )
+
+
+def _sanitize_lean_comment(value: Any) -> str:
+    """Sanitize untrusted text for safe single-line Lean `--` comment interpolation."""
+    text = str(value or "")
+    cleaned = "".join(
+        ""
+        if (
+            ch in "\r\n"
+            or ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or unicodedata.category(ch) in ("Cc", "Cf")
+        )
+        else ch
+        for ch in text
+    )
+    while "/-" in cleaned or "-/" in cleaned:
+        cleaned = cleaned.replace("/-", "_").replace("-/", "_")
+    return cleaned.strip()
 
 
 def _is_macos_system_symlink(path: Path) -> bool:
@@ -218,15 +249,31 @@ def _find_primary_source_in_dir(dir_path: Path) -> Path:
             return cand
 
     found: List[Path] = []
+    saw_unsafe_source = False
     for root_s, dirs, files in os.walk(dir_path, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (Path(root_s) / d).is_symlink())
+        safe_dirs: List[str] = []
+        for d in sorted(dirs):
+            if d in SKIP_DIRS or (Path(root_s) / d).is_symlink():
+                continue
+            if _has_unsafe_filename_chars(d):
+                saw_unsafe_source = True
+                continue
+            safe_dirs.append(d)
+        dirs[:] = safe_dirs
         for fname in sorted(files):
             ext = Path(fname).suffix.lower()
             if ext in _EXT_TO_LANG:
+                if _has_unsafe_filename_chars(fname):
+                    saw_unsafe_source = True
+                    continue
                 p = Path(root_s) / fname
                 if not p.is_symlink():
                     found.append(p)
     if not found:
+        if saw_unsafe_source:
+            raise ValueError(
+                f"refusing source file with control characters or newlines in directory: {dir_path}"
+            )
         raise ValueError(
             f"no supported source file (.rt, .root, .rs) found in directory: {dir_path}"
         )
@@ -241,8 +288,8 @@ def _load_target_source(
     """Safely load a target file or directory, returning `(source, language, display_filename, sha256)`."""
     if not isinstance(raw_target, str) or not raw_target.strip():
         raise ValueError("Target path must be a non-empty string.")
-    if _CONTROL_CHAR_RE.search(raw_target):
-        raise ValueError("Target path contains invalid control characters or NUL bytes.")
+    if _has_unsafe_filename_chars(raw_target):
+        raise ValueError("Target path contains invalid control characters, bidi controls, or NUL bytes.")
     cleaned = raw_target.strip()
     if _URL_SCHEME_RE.match(cleaned) or cleaned.startswith("git@"):
         raise ValueError("Remote URL targets are not supported for equivalence checks.")
@@ -304,6 +351,8 @@ def _load_target_source(
     if candidate.is_dir():
         candidate = _find_primary_source_in_dir(candidate)
         _reject_unjailed_symlink(candidate)
+    if _has_unsafe_filename_chars(candidate.name):
+        raise ValueError("Target filename contains invalid control characters or newlines.")
     ext = candidate.suffix.lower()
     if ext not in _EXT_TO_LANG:
         raise ValueError(
@@ -427,8 +476,8 @@ def _isolate_fn_slice(source: str, language: str, fn_name: Optional[str]) -> Tup
     target = fn_name.strip()
     # Check opcode slice selector like `op0`, `op_0`, `op1`, `op2`, `op3`
     op_m = re.fullmatch(r"op_?(\d+)", target, re.IGNORECASE)
-    if op_m:
-        op_num = int(op_m.group(1))
+    op_num = safe_parse_int(op_m.group(1)) if op_m else None
+    if op_num is not None:
         if language == "rattle":
             # Keep preamble guards + the matching `if op == N { ... }` branch (or final fallback for op == 3)
             lines = source.splitlines()
@@ -542,7 +591,9 @@ def _extract_constants(text: str) -> Dict[str, int]:
     ):
         name = m.group(1)
         # Skip loop counters or mutable accumulators initialized to 0/1 unless clearly constant-named
-        val = int(m.group(2))
+        val = safe_parse_int(m.group(2))
+        if val is None:
+            continue
         if name.isupper() or name in {
             "fee_bps", "bps", "scale", "denom", "denominator", "fee_num", "fee_den",
             "fee_rate", "rate_bps", "max_bps", "precision", "offset", "virtual_offset",
@@ -608,41 +659,57 @@ def _extract_domain_bounds(text: str) -> Dict[str, Any]:
     lower_caps: List[int] = []
 
     for m in re.finditer(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*u(?:8|64)\s+(\d+)\s*\.\.\s*(\d+)\b", text):
-        lower_caps.append(int(m.group(1)))
-        upper_caps.append(int(m.group(2)))
+        lo_v = safe_parse_int(m.group(1))
+        hi_v = safe_parse_int(m.group(2))
+        if lo_v is not None and hi_v is not None:
+            lower_caps.append(lo_v)
+            upper_caps.append(hi_v)
 
     for m in re.finditer(r"\b(?:require|requires\s*\{[^}]*)\s*[A-Za-z_][A-Za-z0-9_.]*\s*<=\s*(\d+)\b", text):
-        v = int(m.group(1))
-        if v >= 2:
+        v = safe_parse_int(m.group(1))
+        if v is not None and v >= 2:
             upper_caps.append(v)
     for m in re.finditer(r"\b(?:require|requires\s*\{[^}]*)\s*[A-Za-z_][A-Za-z0-9_.]*\s*>=\s*(\d+)\b", text):
-        lower_caps.append(int(m.group(1)))
+        v = safe_parse_int(m.group(1))
+        if v is not None:
+            lower_caps.append(v)
 
     # Rattle/Rust rejection guards: `if x > 10000 { return ... }` or `if x < 1 { return ... }`
     for m in re.finditer(r"\bif\s+[^{}\n]*\b[A-Za-z_][A-Za-z0-9_.]*\s*>\s*(\d+)\b[^{}\n]*\{\s*return\b", text):
-        v = int(m.group(1))
-        if v >= 2:
+        v = safe_parse_int(m.group(1))
+        if v is not None and v >= 2:
             upper_caps.append(v)
     for m in re.finditer(r"\bif\s+[^{}\n]*\b[A-Za-z_][A-Za-z0-9_.]*\s*<\s*(\d+)\b[^{}\n]*\{\s*return\b", text):
-        lower_caps.append(int(m.group(1)))
+        v = safe_parse_int(m.group(1))
+        if v is not None:
+            lower_caps.append(v)
 
     # Rust `require_lte!(x, N)` / `require_gte!(x, N)` / `(lo..=hi).contains`
     for m in re.finditer(r"\(\s*(\d+)\s*\.\.=\s*(\d+)\s*\)\.contains\b", text):
-        lower_caps.append(int(m.group(1)))
-        upper_caps.append(int(m.group(2)))
+        lo_v = safe_parse_int(m.group(1))
+        hi_v = safe_parse_int(m.group(2))
+        if lo_v is not None and hi_v is not None:
+            lower_caps.append(lo_v)
+            upper_caps.append(hi_v)
     for m in re.finditer(r"\brequire_lte!\s*\(\s*[^,]+,\s*(\d+)\b", text):
-        upper_caps.append(int(m.group(1)))
+        v = safe_parse_int(m.group(1))
+        if v is not None:
+            upper_caps.append(v)
     for m in re.finditer(r"\brequire_gte!\s*\(\s*[^,]+,\s*(\d+)\b", text):
-        lower_caps.append(int(m.group(1)))
+        v = safe_parse_int(m.group(1))
+        if v is not None:
+            lower_caps.append(v)
 
     # Also plain `x <= N` inside `requires { ... }` blocks (multi-clause)
     for req_blk in re.findall(r"\brequires\s*\{([^}]*)\}", text):
         for m in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*<=\s*(\d+)\b", req_blk):
-            v = int(m.group(1))
-            if v >= 2:
+            v = safe_parse_int(m.group(1))
+            if v is not None and v >= 2:
                 upper_caps.append(v)
         for m in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_.]*\s*>=\s*(\d+)\b", req_blk):
-            lower_caps.append(int(m.group(1)))
+            v = safe_parse_int(m.group(1))
+            if v is not None:
+                lower_caps.append(v)
         if re.search(r">\s*0\b|>=\s*1\b|!=\s*0\b", req_blk):
             requires_positive = True
 
@@ -730,9 +797,9 @@ def extract_comparable_kernel(
         compact,
     )
     if m_amm_fee:
-        num_ints = [int(g) for g in m_amm_fee.groups()[:5] if g is not None]
-        den1_ints = [int(g) for g in m_amm_fee.groups()[5:7] if g is not None]
-        den2_ints = [int(g) for g in m_amm_fee.groups()[7:9] if g is not None]
+        num_ints = [v for g in m_amm_fee.groups()[:5] if g is not None for v in (safe_parse_int(g),) if v is not None]
+        den1_ints = [v for g in m_amm_fee.groups()[5:7] if g is not None for v in (safe_parse_int(g),) if v is not None]
+        den2_ints = [v for g in m_amm_fee.groups()[7:9] if g is not None for v in (safe_parse_int(g),) if v is not None]
         if num_ints and den1_ints and den2_ints:
             keep_cand = num_ints[0]
             d1, d2 = den1_ints[0], den2_ints[0]
@@ -753,13 +820,15 @@ def extract_comparable_kernel(
     # Also match `let dx_fee = dx * 997; (y * dx_fee) / (x * 1000 + dx_fee)` (either add order)
     for m_keep in re.finditer(rf"\b({_ID})\s*=\s*(?:{_ID}\s*\*\s*(\d+)|(\d+)\s*\*\s*{_ID})\b", compact):
         alias = m_keep.group(1)
-        keep_val = int(m_keep.group(2) if m_keep.group(2) is not None else m_keep.group(3))
+        keep_val = safe_parse_int(m_keep.group(2) if m_keep.group(2) is not None else m_keep.group(3))
+        if keep_val is None:
+            continue
         m_den = re.search(
             rf"/\s*\(\s*(?:{_TERM}\s*\+\s*{re.escape(alias)}|{re.escape(alias)}\s*\+\s*{_TERM})\s*\)",
             compact,
         )
         if m_den:
-            s_vals = [int(g) for g in m_den.groups() if g is not None]
+            s_vals = [v for g in m_den.groups() if g is not None for v in (safe_parse_int(g),) if v is not None]
             if s_vals and s_vals[0] > keep_val > 0:
                 scale_val = s_vals[0]
                 return {
@@ -812,14 +881,17 @@ def extract_comparable_kernel(
         r"\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\*\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*(\d+)\s*\)\s*\)\s*/\s*\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*(\d+)\s*\)",
         compact,
     )
-    if m_share_off and int(m_share_off.group(1)) == int(m_share_off.group(2)):
-        return {
-            **base,
-            "family": "pro_rata_share",
-            "rounding": "floor",
-            "params": {"virtual_offset": int(m_share_off.group(1))},
-            "expression": m_share_off.group(0),
-        }
+    if m_share_off:
+        off1 = safe_parse_int(m_share_off.group(1))
+        off2 = safe_parse_int(m_share_off.group(2))
+        if off1 is not None and off1 == off2:
+            return {
+                **base,
+                "family": "pro_rata_share",
+                "rounding": "floor",
+                "params": {"virtual_offset": off1},
+                "expression": m_share_off.group(0),
+            }
     if re.search(r"\b(?:total_supply|total_assets|shares|minted)\b", compact, re.IGNORECASE):
         m_sh_ceil = re.search(
             r"(?:muldiv_up\s*\([^)]+\)|\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\*\s*[A-Za-z_][A-Za-z0-9_.]*\s*\+\s*[A-Za-z_][A-Za-z0-9_.]*\s*-\s*1\s*\)\s*/\s*[A-Za-z_][A-Za-z0-9_.]*|\.div_ceil\s*\()",
@@ -852,10 +924,17 @@ def extract_comparable_kernel(
         r"([A-Za-z_][A-Za-z0-9_.]*)\s*-\s*\(\s*\1\s*\*\s*(\d+)\s*\+\s*(\d+)\s*\)\s*/\s*(\d+)",
         compact,
     )
-    if m_net_sub_ceil and int(m_net_sub_ceil.group(3)) == int(m_net_sub_ceil.group(4)) - 1:
-        fee_num = int(m_net_sub_ceil.group(2))
-        scale = int(m_net_sub_ceil.group(4))
-        if 0 < fee_num < scale:
+    if m_net_sub_ceil:
+        fee_num = safe_parse_int(m_net_sub_ceil.group(2))
+        add_term = safe_parse_int(m_net_sub_ceil.group(3))
+        scale = safe_parse_int(m_net_sub_ceil.group(4))
+        if (
+            fee_num is not None
+            and add_term is not None
+            and scale is not None
+            and add_term == scale - 1
+            and 0 < fee_num < scale
+        ):
             return {
                 **base,
                 "family": "bps_fee",
@@ -869,9 +948,9 @@ def extract_comparable_kernel(
         compact,
     )
     if m_net_sub_floor:
-        fee_num = int(m_net_sub_floor.group(2))
-        scale = int(m_net_sub_floor.group(3))
-        if 0 < fee_num < scale:
+        fee_num = safe_parse_int(m_net_sub_floor.group(2))
+        scale = safe_parse_int(m_net_sub_floor.group(3))
+        if fee_num is not None and scale is not None and 0 < fee_num < scale:
             return {
                 **base,
                 "family": "bps_fee",
@@ -885,25 +964,35 @@ def extract_comparable_kernel(
         r"([A-Za-z_][A-Za-z0-9_.]*)\s*\*\s*\(\s*(\d+)\s*-\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)\s*/\s*(\d+)",
         compact,
     )
-    if m_net_var and int(m_net_var.group(2)) == int(m_net_var.group(4)):
-        scale = int(m_net_var.group(2))
-        return {
-            **base,
-            "family": "bps_fee",
-            "rounding": "floor",
-            "params": {"mode": "net_after_fee", "fee_num": None, "scale": scale, "variable_rate": True},
-            "expression": m_net_var.group(0),
-        }
+    if m_net_var:
+        s1 = safe_parse_int(m_net_var.group(2))
+        s2 = safe_parse_int(m_net_var.group(4))
+        if s1 is not None and s1 == s2:
+            return {
+                **base,
+                "family": "bps_fee",
+                "rounding": "floor",
+                "params": {"mode": "net_after_fee", "fee_num": None, "scale": s1, "variable_rate": True},
+                "expression": m_net_var.group(0),
+            }
 
     # 4b. Fixed-rate fee (ceil): `(x * NUM + SCALE - 1) / SCALE` or `muldiv_up(x, NUM, SCALE)` or `(x * NUM).div_ceil(SCALE)`
     m_fee_ceil = re.search(
         r"\(\s*[A-Za-z_][A-Za-z0-9_.]*\s*\*\s*(\d+)\s*\+\s*(\d+)\s*\)\s*/\s*(\d+)",
         compact,
     )
-    if m_fee_ceil and int(m_fee_ceil.group(2)) == int(m_fee_ceil.group(3)) - 1:
-        fee_num = int(m_fee_ceil.group(1))
-        scale = int(m_fee_ceil.group(3))
-        if scale >= 10 and fee_num < scale:
+    if m_fee_ceil:
+        fee_num = safe_parse_int(m_fee_ceil.group(1))
+        add_term = safe_parse_int(m_fee_ceil.group(2))
+        scale = safe_parse_int(m_fee_ceil.group(3))
+        if (
+            fee_num is not None
+            and add_term is not None
+            and scale is not None
+            and add_term == scale - 1
+            and scale >= 10
+            and fee_num < scale
+        ):
             return {
                 **base,
                 "family": "bps_fee",
@@ -919,9 +1008,9 @@ def extract_comparable_kernel(
     )
     if m_fee_ceil_fn:
         g = m_fee_ceil_fn.groups()
-        fee_num = int(g[0] if g[0] is not None else g[2])
-        scale = int(g[1] if g[1] is not None else g[3])
-        if scale >= 10 and fee_num < scale:
+        fee_num = safe_parse_int(g[0] if g[0] is not None else g[2])
+        scale = safe_parse_int(g[1] if g[1] is not None else g[3])
+        if fee_num is not None and scale is not None and scale >= 10 and fee_num < scale:
             return {
                 **base,
                 "family": "bps_fee",
@@ -938,9 +1027,9 @@ def extract_comparable_kernel(
     )
     if m_fee_floor:
         g = m_fee_floor.groups()
-        fee_num = int(g[0] if g[0] is not None else g[2])
-        scale = int(g[1] if g[1] is not None else g[3])
-        if scale >= 10 and 0 < fee_num < scale:
+        fee_num = safe_parse_int(g[0] if g[0] is not None else g[2])
+        scale = safe_parse_int(g[1] if g[1] is not None else g[3])
+        if fee_num is not None and scale is not None and scale >= 10 and 0 < fee_num < scale:
             return {
                 **base,
                 "family": "bps_fee",
@@ -959,12 +1048,15 @@ def extract_comparable_kernel(
     if m_vfee_ceil:
         g = m_vfee_ceil.groups()
         scale = 0
-        if g[0] is not None and int(g[0]) == int(g[1]) - 1:
-            scale = int(g[1])
+        if g[0] is not None and g[1] is not None:
+            v0 = safe_parse_int(g[0])
+            v1 = safe_parse_int(g[1])
+            if v0 is not None and v1 is not None and v0 == v1 - 1:
+                scale = v1
         elif g[2] is not None:
-            scale = int(g[2])
+            scale = safe_parse_int(g[2]) or 0
         elif g[3] is not None:
-            scale = int(g[3])
+            scale = safe_parse_int(g[3]) or 0
         if scale >= 10:
             return {
                 **base,
@@ -981,7 +1073,7 @@ def extract_comparable_kernel(
     )
     if m_vfee_floor:
         g = m_vfee_floor.groups()
-        scale = int(g[0] if g[0] is not None else g[1])
+        scale = safe_parse_int(g[0] if g[0] is not None else g[1]) or 0
         if scale >= 10:
             return {
                 **base,
@@ -1062,30 +1154,39 @@ def extract_comparable_kernel(
     # 7. Clamped / bounded range kernel (`type T = u64 lo..hi`, `.clamp(lo, hi)`, `lo <= x <= hi`)
     m_clamp = re.search(r"\.clamp\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", compact)
     if m_clamp:
-        return {
-            **base,
-            "family": "clamped_range",
-            "rounding": "exact",
-            "params": {"low": int(m_clamp.group(1)), "high": int(m_clamp.group(2)), "mode": "clamp"},
-            "expression": m_clamp.group(0),
-        }
+        lo_v = safe_parse_int(m_clamp.group(1))
+        hi_v = safe_parse_int(m_clamp.group(2))
+        if lo_v is not None and hi_v is not None:
+            return {
+                **base,
+                "family": "clamped_range",
+                "rounding": "exact",
+                "params": {"low": lo_v, "high": hi_v, "mode": "clamp"},
+                "expression": m_clamp.group(0),
+            }
     m_rt = re.search(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*u(?:8|64)\s+(\d+)\s*\.\.\s*(\d+)\b", compact)
     if m_rt:
-        return {
-            **base,
-            "family": "clamped_range",
-            "rounding": "exact",
-            "params": {"low": int(m_rt.group(1)), "high": int(m_rt.group(2)), "mode": "guard"},
-            "expression": m_rt.group(0),
-        }
+        lo_v = safe_parse_int(m_rt.group(1))
+        hi_v = safe_parse_int(m_rt.group(2))
+        if lo_v is not None and hi_v is not None:
+            return {
+                **base,
+                "family": "clamped_range",
+                "rounding": "exact",
+                "params": {"low": lo_v, "high": hi_v, "mode": "guard"},
+                "expression": m_rt.group(0),
+            }
     if domain["explicit_bounds"] and domain["max_input"] is not None:
-        return {
-            **base,
-            "family": "clamped_range",
-            "rounding": "exact",
-            "params": {"low": int(domain["min_input"]), "high": int(domain["max_input"]), "mode": "guard"},
-            "expression": f"{domain['min_input']} <= x <= {domain['max_input']}",
-        }
+        lo_v = safe_parse_int(domain["min_input"])
+        hi_v = safe_parse_int(domain["max_input"])
+        if lo_v is not None and hi_v is not None:
+            return {
+                **base,
+                "family": "clamped_range",
+                "rounding": "exact",
+                "params": {"low": lo_v, "high": hi_v, "mode": "guard"},
+                "expression": f"{lo_v} <= x <= {hi_v}",
+            }
 
     # 8. Simple binary arithmetic fallback (`x + y`, `x * y`, `x / y`, `x % y`, `min`, `max`, `abs_diff`)
     m_arith = re.search(
@@ -2238,9 +2339,11 @@ def run_equivalence_check(
         return base_report
 
     lean_source, theorem_specs, meta = synthesize_equivalence_lean(left_kernel, right_kernel)
+    safe_l_file = _sanitize_lean_comment(l_file)
+    safe_r_file = _sanitize_lean_comment(r_file)
     header = "\n".join([
         "-- Auto-generated by LEAN CAT Cross-Language Equivalence Engine (leancat.equiv.v1).",
-        f"-- Left: {l_lang} ({l_file}) | Right: {r_lang} ({r_file}) | Family: {family}",
+        f"-- Left: {l_lang} ({safe_l_file}) | Right: {r_lang} ({safe_r_file}) | Family: {family}",
         "",
     ])
     full_lean = header + lean_source.rstrip() + "\n"
@@ -2287,6 +2390,7 @@ def run_equivalence_check(
             capture_output=True,
             text=True,
             timeout=90,
+            env=sanitized_lean_env(),
         )
         if checked.returncode != 0:
             err_lines = (checked.stderr or checked.stdout).strip().splitlines()[:8]

@@ -9,7 +9,7 @@ import re
 import stat
 import sys
 from pathlib import Path, PurePosixPath
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 MAX_REVIEW_BYTES = 32_768
@@ -17,6 +17,129 @@ MAX_REVIEW_TOTAL_BYTES = 98_304
 MAX_AUDIT_FILE_BYTES = 524_288
 MAX_AUDIT_TOTAL_BYTES = 8_388_608
 MAX_JSON_BYTES = 4_194_304
+MAX_INT_DIGITS = 39
+
+_LEAN_ENV_ALLOWLIST = (
+    "HOME",
+    "PATH",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "ELAN_HOME",
+    "USER",
+    "LOGNAME",
+    "SYSTEMROOT",
+    "COMSPEC",
+)
+
+
+def sanitized_lean_env() -> Dict[str, str]:
+    """Return a minimal subprocess environment for Lean/Elan excluding all API keys and CI tokens."""
+    env: Dict[str, str] = {}
+    for key in _LEAN_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    return env
+
+
+def safe_parse_int(raw: Any, *, max_digits: int = MAX_INT_DIGITS) -> Optional[int]:
+    """Parse an integer literal safely without risking Python 3.11+ huge-int conversion DoS."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().replace("_", "")
+    if not s:
+        return None
+    sign = ""
+    if s[0] in ("+", "-"):
+        sign, s = s[0], s[1:]
+    if not s:
+        return None
+    base = 10
+    if s.startswith(("0x", "0X")):
+        base = 16
+        s = s[2:]
+    elif s.startswith(("0b", "0B")):
+        base = 2
+        s = s[2:]
+    elif s.startswith(("0o", "0O")):
+        base = 8
+        s = s[2:]
+    if not s:
+        return None
+    # Bound digit length before calling int() (hex/oct/bin scaled conservatively)
+    limit = max_digits if base == 10 else max_digits * 4
+    if len(s) > limit:
+        return None
+    try:
+        return int(sign + s, base)
+    except ValueError:
+        return None
+
+
+def reject_symlink_ancestors(target: Path, *, check_leaf: bool = True) -> None:
+    """Reject symlinks at target or any non-system ancestor directory."""
+    raw = target.expanduser()
+    if check_leaf and raw.is_symlink():
+        raise ValueError(f"refusing to access symlink: {target}")
+    # Expand relative paths against cwd without resolving target symlinks
+    abs_path = raw if raw.is_absolute() else Path(os.path.abspath(str(raw)))
+    # On macOS, /tmp, /var, and /etc are OS-level symlinks into /private/*; skip only those OS roots.
+    parts = abs_path.parts
+    start_idx = 1
+    if (
+        sys.platform == "darwin"
+        and len(parts) >= 2
+        and parts[0] == "/"
+        and parts[1] in ("tmp", "var", "etc")
+        and Path("/", parts[1]).is_symlink()
+    ):
+        start_idx = 2
+    limit = len(parts) if check_leaf else max(len(parts) - 1, start_idx)
+    cur = Path(*parts[:start_idx])
+    for part in parts[start_idx:limit]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"refusing to traverse symlink path: {cur}")
+
+
+def write_text_nosymlink(
+    out: Path,
+    content: str,
+    *,
+    overwrite: bool = True,
+    mode: int = 0o644,
+) -> None:
+    """Write UTF-8 text to a regular file, rejecting ancestor/leaf symlinks and non-regular files."""
+    reject_symlink_ancestors(out, check_leaf=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    reject_symlink_ancestors(out, check_leaf=True)
+    flags = os.O_WRONLY | os.O_CREAT | (0 if overwrite else os.O_EXCL)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(out, flags, mode)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing to write through symlink: {out}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refusing to write to non-regular file: {out}")
+        if overwrite:
+            os.ftruncate(fd, 0)
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
 
 SKIP_DIRS = frozenset({
     ".git",
@@ -114,7 +237,22 @@ def read_regular_file_nosymlink(root: Path, name: str, max_bytes: int = MAX_REVI
 
 
 def read_json(file: Path, max_bytes: int = MAX_JSON_BYTES) -> Any:
-    with file.open("rb") as handle:
+    reject_symlink_ancestors(file, check_leaf=True)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(file, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing to read JSON through symlink: {file}") from exc
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError(f"refusing to read JSON from non-regular file: {file}")
+    with os.fdopen(fd, "rb") as handle:
         raw = handle.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError("JSON artifact is too large")
@@ -127,32 +265,8 @@ def write_json(value: Any, out: Optional[Path], overwrite: bool = False) -> None
         text = json.dumps(value, indent=2, ensure_ascii=ensure_ascii) + "\n"
         print(text, end="")
     else:
-        if out.is_symlink():
-            raise ValueError(f"refusing to write JSON through symlink: {out}")
-        out.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
-        flags = os.O_WRONLY | os.O_CREAT | (0 if overwrite else os.O_EXCL)
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_NONBLOCK"):
-            flags |= os.O_NONBLOCK
-        try:
-            fd = os.open(out, flags, 0o644)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"refusing to write JSON through symlink: {out}") from exc
-            raise
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"refusing to write JSON to non-regular file: {out}")
-            if overwrite:
-                os.ftruncate(fd, 0)
-        except Exception:
-            os.close(fd)
-            raise
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        write_text_nosymlink(out, text, overwrite=overwrite, mode=0o644)
 
 
 def session_home(base: Path | None = None) -> Path:

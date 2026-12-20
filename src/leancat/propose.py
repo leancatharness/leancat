@@ -12,7 +12,7 @@ from leancat.analyze.detectors import (
     is_authority_strictly_bound,
 )
 from leancat.analyze.rust_parser import AccountField, AccountsStruct, FunctionItem, ProgramIR
-from leancat.common import fingerprint
+from leancat.common import fingerprint, safe_parse_int
 from leancat.rattle_verify import build_rattle_fv_candidates
 from leancat.rootbit_verify import build_rootbit_fv_candidates
 
@@ -50,25 +50,40 @@ DEPOSIT_HANDLER_RE = re.compile(
 def _extract_inclusive_range(body: str) -> Optional[Tuple[int, int]]:
     m = re.search(r"\(\s*(\d+)\s*\.\.=\s*(\d+)\s*\)\.contains\b", body)
     if m:
-        return int(m.group(1)), int(m.group(2))
+        lo_v = safe_parse_int(m.group(1))
+        hi_v = safe_parse_int(m.group(2))
+        if lo_v is not None and hi_v is not None:
+            return lo_v, hi_v
 
     # Only pair lower (>=) and upper (<=) bounds that constrain the SAME variable
     lower_bounds: Dict[str, int] = {}
     upper_bounds: Dict[str, int] = {}
 
     for lm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*>=\s*(\d+)\b", body):
-        lower_bounds.setdefault(lm.group(1), int(lm.group(2)))
+        v = safe_parse_int(lm.group(2))
+        if v is not None:
+            lower_bounds.setdefault(lm.group(1), v)
     for lm in re.finditer(r"\b(\d+)\s*<=\s*([A-Za-z_][A-Za-z0-9_.]*)\b", body):
-        lower_bounds.setdefault(lm.group(2), int(lm.group(1)))
+        v = safe_parse_int(lm.group(1))
+        if v is not None:
+            lower_bounds.setdefault(lm.group(2), v)
     for lm in re.finditer(r"\brequire_gte!\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*,\s*(\d+)\b", body):
-        lower_bounds.setdefault(lm.group(1), int(lm.group(2)))
+        v = safe_parse_int(lm.group(2))
+        if v is not None:
+            lower_bounds.setdefault(lm.group(1), v)
 
     for hm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*<=\s*(\d+)\b", body):
-        upper_bounds.setdefault(hm.group(1), int(hm.group(2)))
+        v = safe_parse_int(hm.group(2))
+        if v is not None:
+            upper_bounds.setdefault(hm.group(1), v)
     for hm in re.finditer(r"\b(\d+)\s*>=\s*([A-Za-z_][A-Za-z0-9_.]*)\b", body):
-        upper_bounds.setdefault(hm.group(2), int(hm.group(1)))
+        v = safe_parse_int(hm.group(1))
+        if v is not None:
+            upper_bounds.setdefault(hm.group(2), v)
     for hm in re.finditer(r"\brequire_lte!\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*,\s*(\d+)\b", body):
-        upper_bounds.setdefault(hm.group(1), int(hm.group(2)))
+        v = safe_parse_int(hm.group(2))
+        if v is not None:
+            upper_bounds.setdefault(hm.group(1), v)
 
     for var, lo in lower_bounds.items():
         if var in upper_bounds:
@@ -202,8 +217,13 @@ def build_fv_proposal(
         model_spec = dict(spec)
         if model_spec.get("fn_name") in LEAN4_RESERVED_IDENTS:
             model_spec["fn_name"] = _sanitized_lean_ident(str(model_spec["fn_name"]))
-        if isinstance(model_spec.get("bounds"), tuple):
-            model_spec["bounds"] = [int(model_spec["bounds"][0]), int(model_spec["bounds"][1])]
+        if isinstance(model_spec.get("bounds"), tuple) and len(model_spec["bounds"]) == 2:
+            b0 = safe_parse_int(model_spec["bounds"][0])
+            b1 = safe_parse_int(model_spec["bounds"][1])
+            if b0 is not None and b1 is not None:
+                model_spec["bounds"] = [b0, b1]
+            else:
+                model_spec.pop("bounds", None)
 
         clause_parts: List[str] = []
         if spec["requires_exprs"]:

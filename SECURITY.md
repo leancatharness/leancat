@@ -11,6 +11,6 @@ Please include:
 
 ## Scope & Intended Use
 
-- **LEAN CAT** is an offline-first security audit and formal verification harness for Solana Rust and Lean 4 codebases.
+- **LEAN CAT** is an offline-first security audit and formal verification harness for Solana Rust, Rootbit (`.root`), Rattle (`.rt`), and Lean 4 codebases.
 - Generated exploit PoCs (`leancat poc`) are strictly local-sandbox verification templates (`LiteSVM` / `Anchor` / `solana-program-test`) intended for authorized security testing on code you own or have permission to audit.
 - Static/LLM audits do not constitute formal certification; review every `.verdict.axioms` receipt and `[EXTERNAL_TRUST_BOUNDARY]` before relying on verification outputs.

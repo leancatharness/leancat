@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from leancat.analyze.lean_parser import mask_lean_code
-from leancat.common import ROOT, digest
+from leancat.common import ROOT, digest, sanitized_lean_env, write_text_nosymlink
 from leancat.harness import _matches_only_filter
 from leancat.propose import LEAN4_RESERVED_IDENTS, verify_fv_approval
 from leancat.rattle_verify import RATTLE_TEMPLATES, synthesize_rattle_lean_model
@@ -27,6 +27,7 @@ def _validate_lean_fn_name(raw: Any, default: str) -> str:
     return name
 
 ALLOWED_AXIOMS = frozenset({"propext", "Quot.sound", "Classical.choice"})
+DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4-nightly:nightly-2026-11-17"
 
 # Legacy built-in synthetic fixture hashes (preserved for backward compatibility)
 SOURCE_SPECS = {
@@ -65,11 +66,16 @@ def find_lean_command() -> Tuple[List[str], str]:
     search_path = f"{elan_bin}:{env_path}" if elan_bin.is_dir() else env_path
     elan = shutil.which("elan", path=search_path)
     toolchain_file = ROOT / "lean-toolchain"
-    pinned = toolchain_file.read_text(encoding="utf-8").strip() if toolchain_file.is_file() else ""
+    pinned = (
+        toolchain_file.read_text(encoding="utf-8").strip()
+        if toolchain_file.is_file()
+        else DEFAULT_LEAN_TOOLCHAIN
+    ) or DEFAULT_LEAN_TOOLCHAIN
 
     if elan and pinned:
         listed = subprocess.run(
             [elan, "toolchain", "list"],
+            env=sanitized_lean_env(),
             capture_output=True,
             text=True,
             timeout=15,
@@ -81,7 +87,13 @@ def find_lean_command() -> Tuple[List[str], str]:
 
     lean = shutil.which("lean", path=search_path)
     if lean:
-        ver = subprocess.run([lean, "--version"], capture_output=True, text=True, timeout=15)
+        ver = subprocess.run(
+            [lean, "--version"],
+            env=sanitized_lean_env(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
         label = ver.stdout.splitlines()[0].strip() if ver.returncode == 0 and ver.stdout else "lean"
         return [lean, "-DwarningAsError=true"], label
 
@@ -110,7 +122,7 @@ def parse_axiom_output(stdout: str) -> Dict[str, List[str]]:
 
 
 def audit_lean_source_safety(lean_source: str) -> None:
-    """Forbid sneaking in custom axioms, sorry/sorryAx, admit, unsafe, native_decide, extern, implemented_by, csimp, #eval, run_cmd, or partial defs."""
+    """Forbid sneaking in custom axioms, sorry/sorryAx, admit, unsafe, native_decide, extern, implemented_by, csimp, metaprogramming/IO escapes, #eval, run_cmd/run_elab/run_meta, import, set_option, or partial defs."""
     masked = mask_lean_code(lean_source)
     forbidden = (
         (r"\bsorry\b", "sorry"),
@@ -123,11 +135,33 @@ def audit_lean_source_safety(lean_source: str) -> None:
         (r"\bextern\b", "extern FFI override"),
         (r"implemented_by", "implemented_by override"),
         (r"\bcsimp\b", "csimp compiler override"),
-        (r"#eval\b", "#eval command"),
+        (r"\bimport\b", "import directive"),
+        (r"\bopen\b", "open directive"),
+        (r"\belab_rules\b", "elab_rules declaration"),
+        (r"\bcommand_elab\b", "command_elab declaration"),
+        (r"\bterm_elab\b", "term_elab declaration"),
+        (r"\btactic_elab\b", "tactic_elab declaration"),
+        (r"\bbuiltin_elab\b", "builtin_elab declaration"),
+        (r"\b(?:builtin_)?(?:term_|command_|tactic_)?elab\b", "elab declaration"),
+        (r"\bmacro_rules\b", "macro_rules declaration"),
+        (r"\bmacro\b", "macro declaration"),
+        (r"\bsyntax\b", "syntax declaration"),
+        (r"\bdeclare_syntax_cat\b", "declare_syntax_cat declaration"),
+        (r"\bnotation\b", "notation override"),
+        (r"\bprefix\b", "prefix notation override"),
+        (r"\binfix[lr]?\b", "infix notation override"),
+        (r"\bpostfix\b", "postfix notation override"),
+        (r"\bbuiltin_initialize\b", "builtin_initialize hook"),
+        (r"\binitialize\b", "initialize hook"),
         (r"\brun_cmd\b", "run_cmd command"),
+        (r"\brun_elab\b", "run_elab command"),
+        (r"\brun_meta\b", "run_meta command"),
+        (r"\bIO\.", "IO namespace access"),
+        (r"#\s*eval\b", "#eval command"),
+        (r"#\s*(?:reduce|guard_msgs|synth|check_tactic)\b", "hash command"),
+        (r"#\s*(?!print[ \t]+axioms\b)[A-Za-z_][A-Za-z0-9_]*!?", "hash command"),
         (r"\bpartial\s+(?:def|instance)\b", "partial def"),
-        (r"\bset_option\s+linter\.", "set_option linter override"),
-        (r"\bset_option\s+warningAsError\s+false\b", "set_option warningAsError false"),
+        (r"\bset_option\b", "set_option override"),
     )
     for pattern, label in forbidden:
         if re.search(pattern, masked):
@@ -1473,15 +1507,15 @@ def verify_proposal(
         tmp_dir: Optional[Path] = None
         try:
             if lean_out is not None:
-                lean_out.parent.mkdir(parents=True, exist_ok=True)
-                lean_file = lean_out
+                lean_file = Path(lean_out)
             else:
                 tmp_dir = Path(tempfile.mkdtemp(prefix="leancat-lean-"))
                 lean_file = tmp_dir / "Verification.lean"
-            lean_file.write_text(lean_source, encoding="utf-8")
+            write_text_nosymlink(lean_file, lean_source, overwrite=True)
 
             checked = subprocess.run(
                 [*lean_cmd, str(lean_file)],
+                env=sanitized_lean_env(),
                 capture_output=True,
                 text=True,
                 timeout=90,
@@ -1590,9 +1624,10 @@ def verify_proposal(
             tmp_dir = Path(tempfile.mkdtemp(prefix="leancat-lean-"))
             try:
                 lean_file = tmp_dir / "Verification.lean"
-                lean_file.write_text(lean_source, encoding="utf-8")
+                write_text_nosymlink(lean_file, lean_source, overwrite=True)
                 checked = subprocess.run(
                     [*lean_cmd, str(lean_file)],
+                    env=sanitized_lean_env(),
                     capture_output=True,
                     text=True,
                     timeout=90,
@@ -1729,8 +1764,7 @@ def verify_proposal(
     final_lean = "\n\n".join(src.rstrip() for src in combined_sources if src.strip()) + "\n"
     lean_sha = digest(final_lean.encode("utf-8")) if combined_sources else ""
     if lean_out is not None and combined_sources:
-        lean_out.parent.mkdir(parents=True, exist_ok=True)
-        lean_out.write_text(final_lean, encoding="utf-8")
+        write_text_nosymlink(Path(lean_out), final_lean, overwrite=True)
 
     default_repair_link = (
         "abstract_model_with_llm_proof_repair"
@@ -1802,6 +1836,7 @@ def prove_fixture(hashes: Dict[str, str], plan_sha: str, runner: Any = None) -> 
     checked = run_fn(
         ["sh", str(ROOT / "scripts/check-demo.sh"), family],
         cwd=ROOT,
+        env=sanitized_lean_env(),
         timeout=60,
         capture_output=True,
         text=True,
@@ -1822,7 +1857,11 @@ def prove_fixture(hashes: Dict[str, str], plan_sha: str, runner: Any = None) -> 
         "lean_model_sha256": model_hash,
         "lean_model_path": model_path,
         "implementation_link": "not_established",
-        "lean_toolchain": (ROOT / "lean-toolchain").read_text(encoding="utf-8").strip(),
+        "lean_toolchain": (
+            (ROOT / "lean-toolchain").read_text(encoding="utf-8").strip()
+            if (ROOT / "lean-toolchain").is_file()
+            else DEFAULT_LEAN_TOOLCHAIN
+        ),
         "results": [
             {"theorem": theorem, "conclusion": outcome, "axioms": reports[theorem]}
             for theorem, outcome in case

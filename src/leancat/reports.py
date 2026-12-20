@@ -35,13 +35,42 @@ SARIF_LEVELS = {
 }
 
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-9;?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|[PX^_][^\x1b]*\x1b\\"
+    r"|[@-Z\\-_]"
+    r")|\x9b[0-9;?]*[ -/]*[@-~]"
+)
+
+
+def _strip_ansi_and_controls(value: Any, *, preserve_ws: bool = False) -> str:
+    """Strip ANSI CSI/OSC escape sequences and Unicode Cc/Cf control & bidi chars."""
+    text = _ANSI_ESCAPE_RE.sub("", str(value or ""))
+    if preserve_ws:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        return "".join(
+            ch
+            for ch in text
+            if ch in ("\n", "\t") or unicodedata.category(ch) not in ("Cc", "Cf")
+        )
+    out: List[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Cc":
+            if ch in ("\r", "\n", "\t"):
+                out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out).strip()
+
+
 def _strip_md_controls(value: Any) -> str:
-    """Replace Cc/Cf control and bidi characters with spaces for safe Markdown output."""
-    text = str(value or "")
-    return "".join(
-        " " if unicodedata.category(ch) in ("Cc", "Cf") else ch
-        for ch in text
-    ).strip()
+    """Strip ANSI escapes and replace Cc/Cf control and bidi characters safely for Markdown."""
+    return _strip_ansi_and_controls(value, preserve_ws=False)
 
 
 def _md_prose(value: Any) -> str:
@@ -68,10 +97,11 @@ def _md_cell(value: Any) -> str:
 
 def _md_fence_block(code: str, lang: str = "rust") -> str:
     """Wrap code in a CommonMark fenced block with a dynamic backtick fence."""
-    text = str(code or "").rstrip("\n")
+    text = _strip_ansi_and_controls(code, preserve_ws=True).rstrip("\n")
+    safe_lang = re.sub(r"[^A-Za-z0-9_+-]", "", _strip_ansi_and_controls(lang, preserve_ws=False))
     max_run = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
     fence = "`" * max(3, max_run + 1)
-    return f"{fence}{lang}\n{text}\n{fence}"
+    return f"{fence}{safe_lang}\n{text}\n{fence}"
 
 
 NATIVE_SOLANA_RULES = frozenset({"SOL-026", "SOL-027", "SOL-028", "SOL-029", "SOL-030", "SOL-031"})
@@ -200,15 +230,15 @@ def render_sarif_report(audit_report: Dict[str, Any]) -> Dict[str, Any]:
     results: List[Dict[str, Any]] = []
 
     for f in audit_report.get("findings", []):
-        rule_id = str(f["rule_id"])
-        category = str(f.get("category") or rule_id)
+        rule_id = _strip_ansi_and_controls(f["rule_id"])
+        category = _strip_ansi_and_controls(f.get("category") or rule_id)
         if rule_id not in rule_index_by_id:
             rule_index_by_id[rule_id] = len(rules_list)
             rules_list.append({
                 "id": rule_id,
                 "name": category,
                 "shortDescription": {"text": category},
-                "help": {"text": _sarif_rule_help(rule_id, category)},
+                "help": {"text": _strip_ansi_and_controls(_sarif_rule_help(rule_id, category))},
                 "properties": {"tags": _sarif_rule_tags(rule_id)},
             })
 
@@ -218,7 +248,7 @@ def render_sarif_report(audit_report: Dict[str, Any]) -> Dict[str, Any]:
 
         if evidence:
             primary_ev = evidence[0]
-            primary_file = str(primary_ev["file"])
+            primary_file = _strip_ansi_and_controls(primary_ev["file"])
             primary_line = max(1, int(primary_ev["line"]))
             locations.append({
                 "physicalLocation": {
@@ -227,9 +257,11 @@ def render_sarif_report(audit_report: Dict[str, Any]) -> Dict[str, Any]:
                 }
             })
             for rel_idx, ev in enumerate(evidence[1:], 1):
-                rel_file = str(ev["file"])
+                rel_file = _strip_ansi_and_controls(ev["file"])
                 rel_line = max(1, int(ev["line"]))
-                rel_msg = str(ev.get("snippet") or f"Supporting evidence at {rel_file}:{rel_line}")
+                rel_msg = _strip_ansi_and_controls(
+                    ev.get("snippet") or f"Supporting evidence at {rel_file}:{rel_line}"
+                )
                 related_locations.append({
                     "id": rel_idx,
                     "physicalLocation": {
@@ -250,7 +282,7 @@ def render_sarif_report(audit_report: Dict[str, Any]) -> Dict[str, Any]:
             "ruleIndex": rule_index_by_id[rule_id],
             "level": SARIF_LEVELS.get(f.get("severity", "medium"), "warning"),
             "message": {
-                "text": (
+                "text": _strip_ansi_and_controls(
                     f"[{f['id']}] {f['title']} — {f['summary']} "
                     f"Recommendation: {f['recommendation']}"
                 )

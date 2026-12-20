@@ -1,5 +1,5 @@
-name: "LEAN CAT Solana Security & Lean 4 Audit"
-description: "Run LEAN CAT deterministic Solana Rust security audits, SARIF Code Scanning, PR summary comments, and optional Lean 4 proof gates."
+name: "LEAN CAT Security & Lean 4 Audit"
+description: "Run LEAN CAT deterministic Solana Rust, Rootbit (.root), and Rattle (.rt) security audits, SARIF Code Scanning, PR summary comments, and optional Lean 4 proof gates."
 author: "LEAN CAT"
 
 branding:
@@ -8,7 +8,7 @@ branding:
 
 inputs:
   path:
-    description: "Target directory or Rust/Lean source path to audit."
+    description: "Target directory or Rust, Rootbit (.root), Rattle (.rt), or Lean source path to audit."
     required: false
     default: "."
   fail-on:
@@ -74,17 +74,47 @@ runs:
       run: |
         set -euo pipefail
 
-        mkdir -p "$LEANCAT_OUT_DIR"
+        case "$LEANCAT_PATH" in
+          ""|-*)
+            echo "::error::Invalid 'path' input: must be non-empty and must not start with '-'." >&2
+            exit 2
+            ;;
+        esac
 
-        sarif_target="$LEANCAT_OUT_DIR/report.sarif"
-        pr_comment_target="$LEANCAT_OUT_DIR/pr-comment.md"
-        verdict_target="$LEANCAT_OUT_DIR/leancat.verdict.axioms"
-        summary_json="$LEANCAT_OUT_DIR/ci-summary.json"
+        case "$LEANCAT_OUT_DIR" in
+          ""|-*)
+            echo "::error::Invalid 'out-dir' input: must be non-empty and must not start with '-'." >&2
+            exit 2
+            ;;
+        esac
+
+        out_dir_clean="${LEANCAT_OUT_DIR%/}"
+        if [ -z "$out_dir_clean" ]; then
+          out_dir_clean="$LEANCAT_OUT_DIR"
+        fi
+        if [ -L "$out_dir_clean" ]; then
+          echo "::error::Refusing to use symlinked output directory: $LEANCAT_OUT_DIR" >&2
+          exit 2
+        fi
+
+        mkdir -p -- "$out_dir_clean"
+        if [ -L "$out_dir_clean" ] || [ ! -d "$out_dir_clean" ]; then
+          echo "::error::Refusing to use symlinked or non-directory output path: $LEANCAT_OUT_DIR" >&2
+          exit 2
+        fi
+
+        sarif_target="$out_dir_clean/report.sarif"
+        pr_comment_target="$out_dir_clean/pr-comment.md"
+        verdict_target="$out_dir_clean/leancat.verdict.axioms"
+        summary_json="$(mktemp "${RUNNER_TEMP:-/tmp}/leancat-ci-summary.XXXXXX")"
+        trap 'rm -f -- "$summary_json"' EXIT
 
         cmd=(
-          python3 -m leancat ci "$LEANCAT_PATH"
+          python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import leancat.cli; raise SystemExit(leancat.cli.main(sys.argv[2:]))'
+          "$LEANCAT_ACTION_PATH/src"
+          ci
           --fail-on "$LEANCAT_FAIL_ON"
-          --out-dir "$LEANCAT_OUT_DIR"
+          --out-dir "$out_dir_clean"
           --sarif "$sarif_target"
           --pr-comment "$pr_comment_target"
           --json
@@ -98,39 +128,45 @@ runs:
           cmd+=(--proposal "$LEANCAT_PROPOSAL" --approval "$LEANCAT_APPROVAL")
         fi
 
+        cmd+=(-- "$LEANCAT_PATH")
+
         set +e
-        PYTHONPATH="$LEANCAT_ACTION_PATH/src${PYTHONPATH:+:$PYTHONPATH}" \
-          "${cmd[@]}" > "$summary_json"
+        "${cmd[@]}" > "$summary_json"
         rc=$?
         set -e
 
         readiness="UNKNOWN"
-        if [ -s "$summary_json" ]; then
-          readiness="$(python3 -c '
+        sarif_out=""
+        pr_comment_out=""
+        verdict_out=""
+
+        if [ "$rc" -ne 2 ]; then
+          if [ ! -L "$summary_json" ] && [ -s "$summary_json" ]; then
+            readiness="$(python3 -I -c '
         import json, re, sys
         with open(sys.argv[1], encoding="utf-8") as fh:
             data = json.load(fh)
         grade = str((data.get("readiness") or {}).get("grade") or "UNKNOWN")
         print(re.sub(r"[\r\n]+", "", grade))
         ' "$summary_json" 2>/dev/null || echo "UNKNOWN")"
-        fi
-
-        sarif_out=""
-        if [ -f "$sarif_target" ]; then
-          sarif_out="$sarif_target"
-        fi
-
-        pr_comment_out=""
-        if [ -f "$pr_comment_target" ]; then
-          pr_comment_out="$pr_comment_target"
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            cat "$pr_comment_target" >> "$GITHUB_STEP_SUMMARY" || true
           fi
-        fi
 
-        verdict_out=""
-        if [ -f "$verdict_target" ]; then
-          verdict_out="$verdict_target"
+          if [ ! -L "$out_dir_clean" ] && [ -d "$out_dir_clean" ]; then
+            if [ ! -L "$sarif_target" ] && [ -f "$sarif_target" ]; then
+              sarif_out="$sarif_target"
+            fi
+
+            if [ ! -L "$pr_comment_target" ] && [ -f "$pr_comment_target" ]; then
+              pr_comment_out="$pr_comment_target"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                cat -- "$pr_comment_target" >> "$GITHUB_STEP_SUMMARY" || true
+              fi
+            fi
+
+            if [ ! -L "$verdict_target" ] && [ -f "$verdict_target" ]; then
+              verdict_out="$verdict_target"
+            fi
+          fi
         fi
 
         write_output() {
@@ -146,7 +182,7 @@ runs:
         write_output "exit-code" "$rc"
 
     - name: Upload SARIF to GitHub Code Scanning
-      if: always() && inputs.upload-sarif == 'true' && steps.audit.outputs.sarif-file != ''
+      if: always() && inputs.upload-sarif == 'true' && steps.audit.outputs.exit-code != '2' && steps.audit.outputs.sarif-file != ''
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: ${{ steps.audit.outputs.sarif-file }}

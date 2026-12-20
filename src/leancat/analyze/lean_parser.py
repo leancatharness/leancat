@@ -80,23 +80,45 @@ def _is_lean_ident_char(ch: str) -> bool:
 
 
 def _mask_lean_range(source: str, start: int, stop_on_rbrace: bool) -> Tuple[List[str], int]:
-    """Mask Lean 4 comments, string/raw-string/char literals, and guillemets from `start`.
+    """Iteratively mask Lean 4 comments, string/raw-string/char literals, and guillemets from `start`.
 
     When `stop_on_rbrace` is True (inside an interpolated string `{...}` expression),
     stops at the matching closing `}` at brace depth 0 and preserves code inside `{...}`
-    while still recursively masking nested comments and literals.
+    while still masking nested comments and literals without Python call-stack recursion.
     """
     out: List[str] = []
     n = len(source)
     i = start
-    brace_depth = 0
-    while i < n:
+    # Explicit state stack: ("code", brace_depth, stop_on_rbrace) or ("interp_str", 0, False)
+    frames: List[Tuple[str, int, bool]] = [("code", 0, stop_on_rbrace)]
+
+    while i < n and frames:
+        mode, brace_depth, frame_stop = frames[-1]
+
+        if mode == "interp_str":
+            c = source[i]
+            if c == "\\" and i + 1 < n:
+                out.append(" ")
+                out.append("\n" if source[i + 1] == "\n" else " ")
+                i += 2
+                continue
+            if c == "{":
+                out.append("{")
+                i += 1
+                frames.append(("code", 0, True))
+                continue
+            out.append("\n" if c == "\n" else " ")
+            i += 1
+            if c == '"':
+                frames.pop()
+            continue
+
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
 
-        if stop_on_rbrace:
+        if frame_stop:
             if ch == "{":
-                brace_depth += 1
+                frames[-1] = ("code", brace_depth + 1, True)
                 out.append("{")
                 i += 1
                 continue
@@ -104,8 +126,11 @@ def _mask_lean_range(source: str, start: int, stop_on_rbrace: bool) -> Tuple[Lis
                 if brace_depth == 0:
                     out.append("}")
                     i += 1
-                    return out, i
-                brace_depth -= 1
+                    frames.pop()
+                    if not frames:
+                        return out, i
+                    continue
+                frames[-1] = ("code", brace_depth - 1, True)
                 out.append("}")
                 i += 1
                 continue
@@ -206,18 +231,15 @@ def _mask_lean_range(source: str, start: int, stop_on_rbrace: bool) -> Tuple[Lis
             is_interp = i >= 2 and source[i - 1] == "!" and _is_lean_ident_char(source[i - 2])
             out.append(" ")
             i += 1
+            if is_interp:
+                frames.append(("interp_str", 0, False))
+                continue
             while i < n:
                 c = source[i]
                 if c == "\\" and i + 1 < n:
                     out.append(" ")
                     out.append("\n" if source[i + 1] == "\n" else " ")
                     i += 2
-                    continue
-                if is_interp and c == "{":
-                    out.append("{")
-                    i += 1
-                    inner_out, i = _mask_lean_range(source, i, stop_on_rbrace=True)
-                    out.extend(inner_out)
                     continue
                 out.append("\n" if c == "\n" else " ")
                 i += 1

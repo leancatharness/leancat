@@ -83,7 +83,7 @@ if [ -n "$FROM_LOCAL" ]; then
     printf 'leancat-install: error: pyproject.toml not found in: %s\n' "$FROM_LOCAL" >&2
     exit 1
   fi
-  SOURCE_SPEC="$(cd "$FROM_LOCAL" && pwd)"
+  SOURCE_SPEC="$(cd -- "$FROM_LOCAL" && pwd)"
 else
   SOURCE_SPEC="git+${REPO_URL}"
 fi
@@ -96,8 +96,9 @@ ensure_path_hint() {
   case ":${PATH:-}:" in
     *":${target_bin}:"*) ;;
     *)
+      escaped_bin="$(printf '%s' "$target_bin" | sed "s/'/'\\\\''/g")"
       printf '\nNote: %s is not on your PATH. Add it with:\n' "$target_bin"
-      printf '  export PATH="%s:$PATH"\n' "$target_bin"
+      printf "  export PATH='%s':\"\$PATH\"\n" "$escaped_bin"
       ;;
   esac
 }
@@ -105,7 +106,7 @@ ensure_path_hint() {
 if command -v uv >/dev/null 2>&1; then
   printf 'Installing LEAN CAT with uv tool...\n'
   if [ "$PREFIX_EXPLICIT" -eq 1 ]; then
-    mkdir -p "$BIN_DIR" "$PREFIX/share/leancat/uv-tools"
+    mkdir -p -- "$BIN_DIR" "$PREFIX/share/leancat/uv-tools"
     UV_TOOL_DIR="$PREFIX/share/leancat/uv-tools" UV_TOOL_BIN_DIR="$BIN_DIR" uv tool install --force "$SOURCE_SPEC"
     ensure_path_hint "$BIN_DIR"
   else
@@ -118,7 +119,7 @@ fi
 if command -v pipx >/dev/null 2>&1; then
   printf 'Installing LEAN CAT with pipx...\n'
   if [ "$PREFIX_EXPLICIT" -eq 1 ]; then
-    mkdir -p "$BIN_DIR"
+    mkdir -p -- "$BIN_DIR"
     PIPX_BIN_DIR="$BIN_DIR" pipx install --force "$SOURCE_SPEC"
     ensure_path_hint "$BIN_DIR"
   else
@@ -133,7 +134,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
+if ! python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
   printf 'leancat-install: error: Python 3.9 or newer is required.\n' >&2
   exit 1
 fi
@@ -144,14 +145,14 @@ if [ -L "$VENV_DIR" ]; then
 fi
 
 printf 'Installing LEAN CAT into isolated virtual environment (%s)...\n' "$VENV_DIR"
-mkdir -p "$(dirname "$VENV_DIR")" "$BIN_DIR"
+mkdir -p -- "$(dirname -- "$VENV_DIR")" "$BIN_DIR"
 
 if [ ! -x "${VENV_DIR}/bin/python" ]; then
   python3 -m venv "$VENV_DIR"
 fi
 
 "${VENV_DIR}/bin/python" -m pip install --upgrade --quiet "$SOURCE_SPEC"
-ln -sf "${VENV_DIR}/bin/leancat" "${BIN_DIR}/leancat"
+ln -sf -- "${VENV_DIR}/bin/leancat" "${BIN_DIR}/leancat"
 
 printf 'LEAN CAT installed to %s/leancat\n' "$BIN_DIR"
 ensure_path_hint "$BIN_DIR"

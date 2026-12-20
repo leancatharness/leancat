@@ -30,7 +30,12 @@ from leancat.analyze.rust_parser import (
     _split_top_level,
     parse_program_ir,
 )
-from leancat.common import MAX_AUDIT_FILE_BYTES, MAX_AUDIT_TOTAL_BYTES, digest
+from leancat.common import (
+    MAX_AUDIT_FILE_BYTES,
+    MAX_AUDIT_TOTAL_BYTES,
+    digest,
+    reject_symlink_ancestors,
+)
 from leancat.config import scrub_secrets
 from leancat.ingest import ingest_target
 from leancat.verdict import (
@@ -100,6 +105,17 @@ _HARD_BLOCKER_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
         ),
     ),
     ("ffi_or_transmute", re.compile(r'\bextern\s+"|\btransmute\b')),
+    (
+        "compile_time_macro_or_env",
+        re.compile(
+            r"\binclude!\s*[\(\[\{]"
+            r"|\binclude_str!\s*[\(\[\{]"
+            r"|\binclude_bytes!\s*[\(\[\{]"
+            r"|\benv!\s*[\(\[\{]"
+            r"|\boption_env!\s*[\(\[\{]"
+            r"|\bmacro_rules!"
+        ),
+    ),
 )
 
 # Solana / Anchor / Pinocchio handler boundary markers (refactorable into pure functional core + thin shell)
@@ -696,24 +712,33 @@ def export_aeneas_crate(
     }
 
 
-def _read_regular_bytes_nosymlink(path: Path) -> bytes:
-    if path.is_symlink():
-        raise ValueError(f"refusing to read symlink file: {path}")
+def _read_regular_bytes_nosymlink(path: Path, *, max_bytes: int = MAX_AUDIT_FILE_BYTES) -> bytes:
+    reject_symlink_ancestors(path, check_leaf=True)
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     if hasattr(os, "O_NONBLOCK"):
         flags |= os.O_NONBLOCK
-    fd = os.open(path, flags)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing to read symlink file: {path}") from exc
+        raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"expected a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"file exceeds maximum allowed size ({max_bytes} bytes): {path}")
     except Exception:
         os.close(fd)
         raise
     with os.fdopen(fd, "rb") as handle:
-        return handle.read()
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"file exceeds maximum allowed size ({max_bytes} bytes): {path}")
+    return raw
 
 
 def _hash_lean_files(out_lean_dir: Path) -> Dict[str, str]:
@@ -844,11 +869,38 @@ _EXTRACTED_LEAN_FORBIDDEN: Tuple[Tuple[re.Pattern, str], ...] = (
     ),
     (re.compile(r"\bunsafe\b"), "unsafe"),
     (re.compile(r"\bcsimp\b"), "csimp"),
-    (re.compile(r"#[ \t]*eval\b"), "#eval"),
-    (re.compile(r"#[ \t]*reduce\b"), "#reduce"),
+    (re.compile(r"\bimport\b"), "import"),
+    (re.compile(r"\bopen\b"), "open"),
+    (re.compile(r"\belab_rules\b"), "elab_rules"),
+    (re.compile(r"\bcommand_elab\b"), "command_elab"),
+    (re.compile(r"\bterm_elab\b"), "term_elab"),
+    (re.compile(r"\btactic_elab\b"), "tactic_elab"),
+    (re.compile(r"\bbuiltin_elab\b"), "builtin_elab"),
+    (re.compile(r"\b(?:builtin_)?(?:term_|command_|tactic_)?elab\b"), "elab"),
+    (re.compile(r"\bmacro_rules\b"), "macro_rules"),
+    (re.compile(r"\bmacro\b"), "macro"),
+    (re.compile(r"\bsyntax\b"), "syntax"),
+    (re.compile(r"\bdeclare_syntax_cat\b"), "declare_syntax_cat"),
+    (re.compile(r"\bnotation\b"), "notation"),
+    (re.compile(r"\bprefix\b"), "prefix"),
+    (re.compile(r"\binfix[lr]?\b"), "infix"),
+    (re.compile(r"\bpostfix\b"), "postfix"),
+    (re.compile(r"\bbuiltin_initialize\b"), "builtin_initialize"),
+    (re.compile(r"\binitialize\b"), "initialize"),
     (re.compile(r"\brun_cmd\b"), "run_cmd"),
+    (re.compile(r"\brun_elab\b"), "run_elab"),
+    (re.compile(r"\brun_meta\b"), "run_meta"),
+    (re.compile(r"\bIO\."), "IO."),
+    (re.compile(r"#\s*(?:eval|reduce|guard_msgs|synth|check_tactic)\b"), "#eval/#reduce"),
+    (re.compile(r"#\s*[A-Za-z_][A-Za-z0-9_]*!?"), "hash command"),
+    (re.compile(r"\bset_option\b"), "set_option"),
+    (re.compile(r"\battribute\b"), "attribute"),
     (re.compile(r"\bvariables?\b"), "variable"),
     (re.compile(r"\bpartial\s+(?:def|instance)\b"), "partial def"),
+)
+
+_EXTRACTED_NS_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])\b(?P<kw>namespace|section|end)\b(?:[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_.]*))?"
 )
 
 _LEAN_NS_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$")
@@ -967,19 +1019,97 @@ def _load_extracted_lean_dir(lean_dir: Path) -> Dict[str, str]:
 
 
 def _find_forbidden_lean_markers(extracted_lean_files: Dict[str, str]) -> List[Dict[str, Any]]:
-    """Scan comment/string-masked Lean 4 sources for forbidden soundness escapes."""
+    """Scan comment/string-masked Lean 4 sources for forbidden soundness and metaprogramming escapes."""
     hits: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, int, str]] = set()
     for relpath, source in sorted(extracted_lean_files.items()):
         masked = mask_lean_code(source)
-        for line_no, mline in enumerate(masked.splitlines(), 1):
-            for pat, label in _EXTRACTED_LEAN_FORBIDDEN:
-                if pat.search(mline):
+        for pat, label in _EXTRACTED_LEAN_FORBIDDEN:
+            for match in pat.finditer(masked):
+                line_no = masked.count("\n", 0, match.start()) + 1
+                key = (relpath, line_no, label)
+                if key not in seen:
+                    seen.add(key)
                     hits.append({
                         "file": relpath,
                         "line": line_no,
                         "marker": label,
                     })
+    hits.sort(key=lambda item: (item["file"], item["line"], item["marker"]))
     return hits
+
+
+def _find_unbalanced_lean_namespaces(extracted_lean_files: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Verify balanced `namespace`/`section`/`end` structure so untrusted Lean cannot close `end Extracted` early."""
+    issues: List[Dict[str, Any]] = []
+    for relpath, source in sorted(extracted_lean_files.items()):
+        masked = mask_lean_code(source)
+        stack: List[Tuple[str, str]] = []
+        depth = 0
+        cursor = 0
+        failed = False
+        for match in _EXTRACTED_NS_TOKEN_RE.finditer(masked):
+            for ch in masked[cursor : match.start()]:
+                if ch in "([{⟨":
+                    depth += 1
+                elif ch in ")]}⟩" and depth > 0:
+                    depth -= 1
+            cursor = match.end()
+            if depth != 0:
+                continue
+            line_no = masked.count("\n", 0, match.start()) + 1
+            kw = match.group("kw")
+            target = match.group("name")
+            if kw == "namespace":
+                if not target:
+                    issues.append({
+                        "file": relpath,
+                        "line": line_no,
+                        "reason": "unnamed namespace directive",
+                    })
+                    failed = True
+                    break
+                for part in target.split("."):
+                    if part:
+                        stack.append(("namespace", part))
+            elif kw == "section":
+                if target:
+                    for part in target.split("."):
+                        if part:
+                            stack.append(("section", part))
+                else:
+                    stack.append(("section", ""))
+            elif kw == "end":
+                if not stack:
+                    issues.append({
+                        "file": relpath,
+                        "line": line_no,
+                        "reason": f"unmatched 'end{(' ' + target) if target else ''}' directive",
+                    })
+                    failed = True
+                    break
+                if target:
+                    parts = [p for p in target.split(".") if p]
+                    if len(parts) > len(stack) or [nm for _, nm in stack[-len(parts) :]] != parts:
+                        open_ns = ".".join(nm or "<anonymous>" for _, nm in stack)
+                        issues.append({
+                            "file": relpath,
+                            "line": line_no,
+                            "reason": f"mismatched 'end {target}' for open scope '{open_ns}'",
+                        })
+                        failed = True
+                        break
+                    del stack[-len(parts) :]
+                else:
+                    stack.pop()
+        if not failed and stack:
+            open_ns = ".".join(nm or "<anonymous>" for _, nm in stack)
+            issues.append({
+                "file": relpath,
+                "line": max(1, len(masked.splitlines())),
+                "reason": f"unclosed namespace/section '{open_ns}'",
+            })
+    return issues
 
 
 def _parse_rust_params(params_raw: str) -> List[Tuple[str, str]]:
@@ -1316,6 +1446,7 @@ def check_aeneas_refinement(
     core_fns = _parse_core_rust_functions(ir, core_crate_files)
     lean_defs, lean_constants = _parse_extracted_lean_defs(extracted_lean_files)
     forbidden_hits = _find_forbidden_lean_markers(extracted_lean_files)
+    namespace_issues = _find_unbalanced_lean_namespaces(extracted_lean_files)
 
     core_names = {fn["name"] for fn in core_fns}
     # Index Lean defs by short name (preferring non-constant definitions)
@@ -1333,6 +1464,11 @@ def check_aeneas_refinement(
     for hit in forbidden_hits:
         drift_reasons.append(
             f"forbidden Lean construct '{hit['marker']}' in {hit['file']}:{hit['line']}"
+        )
+
+    for ns_issue in namespace_issues:
+        drift_reasons.append(
+            f"unbalanced Lean namespace structure ({ns_issue['reason']}) in {ns_issue['file']}:{ns_issue['line']}"
         )
 
     if not extracted_lean_files:
@@ -1924,6 +2060,13 @@ def generate_aeneas_contract_proofs(
             f"extracted Lean file {first['file']}:{first['line']} contains forbidden construct: {first['marker']}"
         )
 
+    namespace_issues = _find_unbalanced_lean_namespaces(extracted_lean_files)
+    if namespace_issues:
+        first_ns = namespace_issues[0]
+        raise ValueError(
+            f"extracted Lean file {first_ns['file']}:{first_ns['line']} has unbalanced namespace structure: {first_ns['reason']}"
+        )
+
     extracted_sha = _bundle_sha256(extracted_lean_files)
     lean_defs, lean_constants = _parse_extracted_lean_defs(extracted_lean_files)
 
@@ -2016,6 +2159,7 @@ def verify_aeneas_implementation(
     out_dir: Optional[Path] = None,
     verdict_out: Optional[Path] = None,
     overwrite: bool = False,
+    ancestor_boundary: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """End-to-end verification of `/// @leancat` contracts against Aeneas-extracted Rust core Lean 4."""
     from leancat.verify import audit_lean_source_safety, find_lean_command, parse_axiom_output
@@ -2031,7 +2175,7 @@ def verify_aeneas_implementation(
         if not overwrite and Path(verdict_out).exists():
             raise FileExistsError(f"verdict_out already exists (pass overwrite=True): {verdict_out}")
 
-    ws = ingest_target([str(target)])
+    ws = ingest_target([str(target)], ancestor_boundary=ancestor_boundary)
     tmp_root: Optional[Path] = None
     try:
         if not ws.rust_files:

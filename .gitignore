@@ -1,3 +1,25 @@
+# Python
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+src/*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local environment
+.env
+.env.*
+
+# LEAN CAT local state & CI artifacts
 .leancat/
+.leancat-ci/
+
+# OS & editor artifacts
+.DS_Store
+*.swp

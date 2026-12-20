@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from leancat.common import safe_parse_int
+
 SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 SPL_TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
@@ -663,7 +665,7 @@ def _parse_require(
         err_token = m.group(1)
         cond = cond[: m.start()].strip()
         if re.fullmatch(r"-?\d+", err_token):
-            resolved = int(err_token)
+            resolved = safe_parse_int(err_token)
         elif err_token in error_decls:
             resolved = error_decls[err_token].code
     return RootbitRequire(
@@ -919,15 +921,21 @@ def _parse_single_program(
         if head == "error":
             em = _ERROR_DECL_RE.match(stripped)
             if em:
-                ed = RootbitErrorDecl(
-                    name=em.group(1),
-                    code=int(em.group(2)),
-                    file=relpath,
-                    line=line_no,
-                    raw_line=raw_first,
-                )
-                prog.errors.append(ed)
-                errors_by_name[ed.name] = ed
+                err_code = safe_parse_int(em.group(2))
+                if err_code is not None:
+                    ed = RootbitErrorDecl(
+                        name=em.group(1),
+                        code=err_code,
+                        file=relpath,
+                        line=line_no,
+                        raw_line=raw_first,
+                    )
+                    prog.errors.append(ed)
+                    errors_by_name[ed.name] = ed
+                else:
+                    prog.parse_errors.append(
+                        f"line {line_no}: error code literal out of bounds for `{em.group(1)}`"
+                    )
             else:
                 prog.parse_errors.append(f"line {line_no}: malformed error declaration")
             continue
@@ -936,27 +944,45 @@ def _parse_single_program(
             tm = _TYPE_RANGE_RE.match(stripped)
             if tm:
                 base_type = tm.group(2)
-                low = int(tm.group(3))
-                high = int(tm.group(4))
+                low = safe_parse_int(tm.group(3))
+                high = safe_parse_int(tm.group(4))
                 max_val = 255 if base_type == "u8" else (1 << 64) - 1
-                is_valid = low <= high and high <= max_val
-                if not is_valid:
+                if low is None or high is None:
                     prog.parse_errors.append(
                         f"line {line_no}: invalid type range `{tm.group(1)}` "
-                        f"({base_type} {low}..{high}; expected 0 <= low <= high <= {max_val})"
+                        f"({base_type} literal exceeds integer bounds; expected 0 <= low <= high <= {max_val})"
                     )
-                prog.range_types.append(
-                    RootbitRangeType(
-                        name=tm.group(1),
-                        base_type=base_type,
-                        low=low,
-                        high=high,
-                        file=relpath,
-                        line=line_no,
-                        raw_line=raw_first,
-                        is_valid=is_valid,
+                    prog.range_types.append(
+                        RootbitRangeType(
+                            name=tm.group(1),
+                            base_type=base_type,
+                            low=low if low is not None else max_val + 1,
+                            high=high if high is not None else max_val + 1,
+                            file=relpath,
+                            line=line_no,
+                            raw_line=raw_first,
+                            is_valid=False,
+                        )
                     )
-                )
+                else:
+                    is_valid = low <= high and high <= max_val
+                    if not is_valid:
+                        prog.parse_errors.append(
+                            f"line {line_no}: invalid type range `{tm.group(1)}` "
+                            f"({base_type} {low}..{high}; expected 0 <= low <= high <= {max_val})"
+                        )
+                    prog.range_types.append(
+                        RootbitRangeType(
+                            name=tm.group(1),
+                            base_type=base_type,
+                            low=low,
+                            high=high,
+                            file=relpath,
+                            line=line_no,
+                            raw_line=raw_first,
+                            is_valid=is_valid,
+                        )
+                    )
             else:
                 prog.parse_errors.append(f"line {line_no}: malformed type range declaration")
             continue
