@@ -1209,6 +1209,109 @@ class CrossModelAuditAndCliIntegrationTests(unittest.TestCase):
         self.assertEqual(nous_calls[0][0], "https://inference-api.nousresearch.com/v1/chat/completions")
         self.assertEqual(nous_calls[0][2]["Authorization"], "Bearer nous-test-secret-9999")
 
+        # 6. Venice AI (venice / veniceai alias) adapter uses VENICE_API_KEY and api.venice.ai/api/v1
+        self.assertEqual(normalize_provider("venice"), "venice")
+        self.assertEqual(normalize_provider("veniceai"), "venice")
+        venice_calls = []
+
+        def fake_venice_post(url, payload, headers, timeout=180, *, secrets=()):
+            venice_calls.append((url, payload, headers, secrets))
+            return {
+                "model": "venice-uncensored",
+                "choices": [{"message": {"content": '{"status": "uncensored_ok"}'}}],
+            }
+
+        venice_env = {**self.clean_env, "VENICE_API_KEY": "venice-test-secret-7777"}
+        with mock.patch.dict(os.environ, venice_env, clear=True):
+            with mock.patch("leancat.providers._http_json_post", side_effect=fake_venice_post):
+                resp_venice = call_structured_llm(
+                    "Audit this Solana program.",
+                    {"type": "object", "properties": {"status": {"type": "string"}}},
+                    provider="veniceai",
+                )
+        self.assertEqual(resp_venice.provider, "venice")
+        self.assertEqual(resp_venice.data, {"status": "uncensored_ok"})
+        self.assertEqual(venice_calls[0][0], "https://api.venice.ai/api/v1/chat/completions")
+        self.assertEqual(venice_calls[0][2]["Authorization"], "Bearer venice-test-secret-7777")
+
+    def test_first_run_console_shows_provider_picker_and_accepts_direct_choice(self) -> None:
+        import errno
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+        import time
+
+        from leancat.cli import _resolve_onboarding_selection
+
+        self.assertEqual(_resolve_onboarding_selection("1"), "anthropic")
+        self.assertEqual(_resolve_onboarding_selection("2"), "openai")
+        self.assertEqual(_resolve_onboarding_selection("3"), "google")
+        self.assertEqual(_resolve_onboarding_selection("4"), "venice")
+        self.assertEqual(_resolve_onboarding_selection("veniceai"), "venice")
+        self.assertEqual(_resolve_onboarding_selection("8"), "openai-compat")
+        self.assertEqual(_resolve_onboarding_selection("0"), "offline")
+        self.assertEqual(_resolve_onboarding_selection("offline"), "offline")
+        self.assertIsNone(_resolve_onboarding_selection("/open ./repo"))
+
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 96, 0, 0))
+        env = {
+            **self.clean_env,
+            "TERM": "xterm-256color",
+            "NO_COLOR": "1",
+        }
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "leancat_cli.py"), "console"],
+            cwd=str(ROOT),
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+        )
+        os.close(slave)
+
+        def read_until(marker: bytes, timeout_s: float = 10.0) -> bytes:
+            buf = b""
+            deadline = time.monotonic() + timeout_s
+            while marker not in buf and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not chunk:
+                        break
+                    buf += chunk
+            self.assertIn(marker, buf, buf.decode(errors="replace"))
+            return buf
+
+        try:
+            launch_out = read_until("leancat › ".encode("utf-8")).decode("utf-8", errors="replace")
+            self.assertIn("CHOOSE YOUR PROVIDER", launch_out)
+            self.assertIn("Anthropic Claude", launch_out)
+            self.assertIn("OpenAI", launch_out)
+            self.assertIn("Google Gemini", launch_out)
+            self.assertIn("Venice AI", launch_out)
+            self.assertIn("Nous / Hermes", launch_out)
+            self.assertIn("Abliterated / Local", launch_out)
+            self.assertIn("Offline Mode", launch_out)
+
+            # Choose 0 (Offline Mode) directly at the first prompt
+            os.write(master, b"0\n")
+            offline_out = read_until("leancat › ".encode("utf-8")).decode("utf-8", errors="replace")
+            self.assertIn("Offline mode active", offline_out)
+
+            os.write(master, b"/quit\n")
+            self.assertEqual(proc.wait(5), 0)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+
 
 if __name__ == "__main__":
     unittest.main()

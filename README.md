@@ -79,15 +79,16 @@ pip install -e .
 
 ## BYOK Harness Setup (`connect`, `config`, `doctor`)
 
-Connect any supported provider once via `leancat connect` (stored locally with strict `0600` file permissions under `~/.config/leancat/config.json`, or override with `LEANCAT_CONFIG`), or supply standard environment variables (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `NOUS_API_KEY`, `OLLAMA_BASE_URL`, `OPENAI_COMPAT_BASE_URL`):
+Connect any supported provider on first launch (interactive **"Choose your provider"** picker when you run `./leancat`) or via `leancat connect` (stored locally with strict `0600` file permissions under `~/.config/leancat/config.json`, or override with `LEANCAT_CONFIG`), or supply standard environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `VENICE_API_KEY`, `OPENROUTER_API_KEY`, `NOUS_API_KEY`, `OLLAMA_BASE_URL`, `OPENAI_COMPAT_BASE_URL`):
 
 ```sh
 # Connect your preferred primary auditor (interactive getpass prompt if --api-key is omitted)
-./leancat connect --provider google --model gemini-2.5-pro
 ./leancat connect --provider anthropic --model claude-sonnet-4-20250514
 ./leancat connect --provider openai --model gpt-4.1
-./leancat connect --provider openrouter --model anthropic/claude-sonnet-4
+./leancat connect --provider google --model gemini-2.5-pro
+./leancat connect --provider venice --model venice-uncensored
 ./leancat connect --provider nous --model Hermes-3-Llama-3.1-70B
+./leancat connect --provider openrouter --model anthropic/claude-sonnet-4
 ./leancat connect --provider ollama --model qwen2.5-coder:32b --base-url http://localhost:11434
 ./leancat connect --provider codex
 

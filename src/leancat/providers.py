@@ -138,6 +138,8 @@ def detect_provider(preferred: Optional[str] = None) -> str:
         return "openai"
     if os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip():
         return "gemini"
+    if os.environ.get("VENICE_API_KEY", "").strip():
+        return "venice"
     if os.environ.get("OPENROUTER_API_KEY", "").strip():
         return "openrouter"
     if os.environ.get("NOUS_API_KEY", "").strip():
@@ -153,7 +155,7 @@ def detect_provider(preferred: Optional[str] = None) -> str:
 
     saved_keys = cfg.get("keys") or {}
     saved_urls = cfg.get("base_urls") or {}
-    for candidate in ("anthropic", "openai", "gemini", "openrouter", "nous"):
+    for candidate in ("anthropic", "openai", "gemini", "venice", "openrouter", "nous"):
         if saved_keys.get(candidate):
             return candidate
     if saved_keys.get("ollama") or saved_urls.get("ollama"):
@@ -167,9 +169,9 @@ def detect_provider(preferred: Optional[str] = None) -> str:
     except ValueError as exc:
         raise ValueError(
             "No LLM provider available. Run `leancat connect`, set ANTHROPIC_API_KEY, "
-            "OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY, OPENROUTER_API_KEY, NOUS_API_KEY, "
-            "OLLAMA_BASE_URL, or OPENAI_COMPAT_BASE_URL, sign into Codex CLI, or run with "
-            "--offline for deterministic static analysis."
+            "OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY, VENICE_API_KEY, OPENROUTER_API_KEY, "
+            "NOUS_API_KEY, OLLAMA_BASE_URL, or OPENAI_COMPAT_BASE_URL, sign into Codex CLI, or "
+            "run with --offline for deterministic static analysis."
         ) from exc
 
 
@@ -360,6 +362,8 @@ def call_structured_llm(
         return _call_anthropic(prompt, schema, chosen_model, timeout, cfg=cfg)
     if chosen == "gemini":
         return _call_gemini(prompt, schema, chosen_model, timeout, cfg=cfg)
+    if chosen == "venice":
+        return _call_venice(prompt, schema, chosen_model, timeout, cfg=cfg)
     if chosen == "openrouter":
         return _call_openrouter(prompt, schema, chosen_model, timeout, cfg=cfg)
     if chosen == "nous":
@@ -589,6 +593,32 @@ def _call_openrouter(
         secrets=(api_key,),
     )
     return _parse_chat_completion_response(resp, "openrouter", model)
+
+
+def _call_venice(
+    prompt: str,
+    schema: Dict[str, Any],
+    model: str,
+    timeout: int,
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> ProviderResponse:
+    api_key = get_api_key("venice", cfg=cfg)
+    if not api_key:
+        raise ValueError(
+            "Venice AI API key is not configured. Set VENICE_API_KEY or run `leancat connect --provider venice`."
+        )
+    base_url = get_base_url("venice", cfg=cfg) or DEFAULT_BASE_URLS["venice"]
+    resp = _post_openai_compatible_with_fallback(
+        _chat_completions_url(base_url),
+        prompt,
+        schema,
+        model,
+        {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        timeout=timeout,
+        secrets=(api_key,),
+    )
+    return _parse_chat_completion_response(resp, "venice", model)
 
 
 def _call_nous(

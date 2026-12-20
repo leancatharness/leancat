@@ -158,6 +158,15 @@ class View:
         else:
             self.para("Paste a GitHub URL or local path, or type /help.", "gray", 2)
 
+    def provider_picker(self, providers):
+        self.write()
+        self.para("CHOOSE YOUR PROVIDER", "amber", 2)
+        for num, _key, label, hint in providers:
+            num_txt = self.paint(f"{num}", "amber" if num != "0" else "gray")
+            lbl_txt = self.paint(f"{label:<21}", "white" if num != "0" else "gray")
+            hint_txt = self.paint(hint, "gray")
+            self.write(f"    {num_txt}  {lbl_txt}  {hint_txt}")
+
     def stage(self, name, loaded, approved, proved):
         statuses = (
             ("REVIEW", "draft ready" if loaded else "no draft", "blue"),
@@ -192,7 +201,7 @@ class View:
         for text in (
             "/open <path|url>  Audit a local Solana Rust repo, files, or GitHub URL",
             "/clear            Reset to a blank session",
-            "/connect          Connect a BYOK LLM provider (Google, Anthropic, OpenAI, ...)",
+            "/connect          Choose or switch BYOK LLM provider (Anthropic, OpenAI, Google, Venice, ...)",
             "/config           Show masked BYOK configuration & cross-model routes",
             "/doctor           Check connected providers, Lean 4 / Aeneas toolchain, and git",
             "/mcp [claude|cursor|codex|antigravity|hermes]  Print MCP setup config",

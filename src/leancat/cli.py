@@ -176,7 +176,7 @@ def _render_config(view: View, cfg_view: Dict[str, Any]) -> None:
             tone = "gray"
         extra = (
             f" · {info['base_url']}"
-            if prov in ("ollama", "openai-compat", "nous") and info.get("base_url")
+            if prov in ("ollama", "openai-compat", "nous", "venice") and info.get("base_url")
             else ""
         )
         view.para(f"{label:<18} [{prov:<10}] {key_part} · model {info['model']}{extra}", tone, 4)
@@ -282,27 +282,47 @@ def _render_doctor(view: View, report: Dict[str, Any]) -> None:
             view.para(f"{role_name:<10} › auto", "gray", 4)
 
 
-def _run_interactive_connect(view: View, initial_provider: Optional[str] = None) -> None:
-    wizard_providers = (
-        ("1", "google", "Google Gemini", default_model_for("google")),
-        ("2", "anthropic", "Anthropic Claude", default_model_for("anthropic")),
-        ("3", "openai", "OpenAI", default_model_for("openai")),
-        ("4", "openrouter", "OpenRouter", default_model_for("openrouter")),
+def _onboarding_provider_menu() -> Tuple[Tuple[str, str, str, str], ...]:
+    return (
+        ("1", "anthropic", "Anthropic Claude", default_model_for("anthropic")),
+        ("2", "openai", "OpenAI", default_model_for("openai")),
+        ("3", "google", "Google Gemini", default_model_for("google")),
+        ("4", "venice", "Venice AI", f"{default_model_for('venice')} · private / uncensored"),
         ("5", "nous", "Nous / Hermes", default_model_for("nous")),
-        ("6", "ollama", "Ollama (Local)", default_model_for("ollama")),
-        ("7", "openai-compat", "OpenAI-Compatible", default_model_for("openai-compat")),
-        ("8", "codex", "Codex CLI", default_model_for("codex")),
+        ("6", "openrouter", "OpenRouter", default_model_for("openrouter")),
+        ("7", "ollama", "Ollama (Local)", default_model_for("ollama")),
+        ("8", "openai-compat", "Abliterated / Local", "vLLM · LM Studio · llama.cpp"),
+        ("9", "codex", "Codex CLI", default_model_for("codex")),
+        ("0", "offline", "Offline Mode", "Static audit + Lean 4 only (no LLM)"),
     )
+
+
+def _resolve_onboarding_selection(raw_line: str) -> Optional[str]:
+    """Match a direct provider choice (1-9, 0/offline, or provider name/alias) at the blank prompt."""
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("/"):
+        return None
+    low = stripped.lower()
+    if low in ("0", "offline", "skip"):
+        return "offline"
+    menu = _onboarding_provider_menu()
+    by_num = {num: key for num, key, _, _ in menu if num != "0"}
+    if low in by_num:
+        return by_num[low]
+    if low in PROVIDER_CHOICES:
+        return normalize_provider(low)
+    return None
+
+
+def _run_interactive_connect(view: View, initial_provider: Optional[str] = None) -> None:
+    wizard_providers = tuple(row for row in _onboarding_provider_menu() if row[0] != "0")
     by_choice = {num: name for num, name, _, _ in wizard_providers}
 
     chosen_raw = (initial_provider or "").strip()
     if not chosen_raw:
-        view.write()
-        view.para("CONNECT BYOK PROVIDER", "blue", 2)
-        for num, name, label, def_model in wizard_providers:
-            view.para(f"{num}. {name:<14} {label:<18} (default: {def_model})", "white", 4)
-        chosen_raw = input("\nProvider (1-8 or name/alias, Enter to cancel): ").strip()
-        if not chosen_raw:
+        view.provider_picker(_onboarding_provider_menu())
+        chosen_raw = input("\nChoose provider (1-9, name/alias, or 0/Enter to cancel): ").strip()
+        if not chosen_raw or chosen_raw.lower() in ("0", "offline", "skip"):
             view.note("Cancelled.", "gray")
             return
 
@@ -1178,6 +1198,7 @@ def console(
             view.para(f"/findings · /surface · /propose{extra} · /export out.html", "gray", 2)
 
     view.launch(subtitle=subtitle)
+    awaiting_provider_choice = False
     if initial_target:
         open_solana_target(initial_target)
         if audit_report and fv_proposal:
@@ -1185,12 +1206,34 @@ def console(
             render_terminal_proposal(view, fv_proposal)
             show_next_steps("audited")
     elif mode == "blank":
-        view.write()
-        view.note(
-            "Ready. Paste a GitHub repo URL, local folder, or Rust file(s) to start a security audit.",
-            "gray",
-        )
-        view.note("Or type /open <path|url>, /case cedar for a synthetic demo, or /help.", "gray")
+        if not has_configured_llm():
+            view.provider_picker(_onboarding_provider_menu())
+            view.write()
+            view.note(
+                "Pick a provider (1-9, name, or 0 for offline) — or paste a GitHub URL / path to audit right away.",
+                "gray",
+            )
+            awaiting_provider_choice = True
+        else:
+            active_prov, active_model = resolve_role_route("auditor")
+            if active_prov is None:
+                try:
+                    active_prov = detect_provider()
+                    active_model = default_model_for(active_prov)
+                except ValueError:
+                    active_prov = None
+            view.write()
+            if active_prov:
+                lbl = PROVIDER_LABELS.get(active_prov, active_prov)
+                view.note(
+                    f"Connected: {lbl} ({active_model or default_model_for(active_prov)}) · /connect to switch provider.",
+                    "green",
+                )
+            view.note(
+                "Ready. Paste a GitHub repo URL, local folder, or Rust/Lean file(s) to start a security audit.",
+                "gray",
+            )
+            view.note("Or type /open <path|url>, /case cedar for a synthetic demo, or /help.", "gray")
     redraw = mode == "fixture"
 
     try:
@@ -1221,6 +1264,25 @@ def console(
                     prompt_label = f"leancat/{safe(workspace.name)}"
 
                 raw_line = input(f"\n{prompt_label} › ")
+                if mode == "blank" and awaiting_provider_choice and not _looks_like_direct_target(raw_line):
+                    picked = _resolve_onboarding_selection(raw_line)
+                    if picked == "offline":
+                        awaiting_provider_choice = False
+                        view.note(
+                            "Offline mode active (deterministic static + Lean 4). Paste a GitHub URL, local path, or /open <repo>.",
+                            "green",
+                        )
+                        view.note("Run /connect anytime to add an LLM provider.", "gray")
+                        continue
+                    if picked is not None:
+                        _run_interactive_connect(view, initial_provider=picked)
+                        awaiting_provider_choice = False
+                        view.note(
+                            "Ready. Paste a GitHub repo URL, local folder, or Rust/Lean file(s) to start auditing.",
+                            "gray",
+                        )
+                        continue
+                awaiting_provider_choice = False
                 if _looks_like_direct_target(raw_line):
                     verb, arg = "open", raw_line.strip()
                 else:

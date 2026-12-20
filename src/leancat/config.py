@@ -17,6 +17,7 @@ CANONICAL_PROVIDERS: Tuple[str, ...] = (
     "gemini",
     "anthropic",
     "openai",
+    "venice",
     "openrouter",
     "nous",
     "ollama",
@@ -26,6 +27,7 @@ CANONICAL_PROVIDERS: Tuple[str, ...] = (
 
 PROVIDER_ALIASES: Dict[str, str] = {
     "google": "gemini",
+    "veniceai": "venice",
     "hermes": "nous",
     "vllm": "openai-compat",
     "lmstudio": "openai-compat",
@@ -40,6 +42,8 @@ PROVIDER_CHOICES: Tuple[str, ...] = (
     "gemini",
     "anthropic",
     "openai",
+    "venice",
+    "veniceai",
     "openrouter",
     "nous",
     "hermes",
@@ -58,6 +62,7 @@ PROVIDER_LABELS: Dict[str, str] = {
     "gemini": "Google Gemini",
     "anthropic": "Anthropic Claude",
     "openai": "OpenAI",
+    "venice": "Venice AI",
     "openrouter": "OpenRouter",
     "nous": "Nous / Hermes",
     "ollama": "Ollama (Local)",
@@ -69,6 +74,7 @@ DEFAULT_MODELS: Dict[str, str] = {
     "gemini": "gemini-2.5-pro",
     "anthropic": "claude-sonnet-4-20250514",
     "openai": "gpt-4.1",
+    "venice": "venice-uncensored",
     "openrouter": "anthropic/claude-sonnet-4",
     "nous": "Hermes-3-Llama-3.1-70B",
     "ollama": "qwen2.5-coder:32b",
@@ -80,6 +86,7 @@ PROVIDER_ENV_VARS: Dict[str, Tuple[str, ...]] = {
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
+    "venice": ("VENICE_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "nous": ("NOUS_API_KEY",),
     "ollama": ("OLLAMA_API_KEY",),
@@ -91,6 +98,7 @@ BASE_URL_ENV_VARS: Dict[str, str] = {
     "gemini": "GEMINI_BASE_URL",
     "anthropic": "ANTHROPIC_BASE_URL",
     "openai": "OPENAI_BASE_URL",
+    "venice": "VENICE_BASE_URL",
     "openrouter": "OPENROUTER_BASE_URL",
     "nous": "NOUS_BASE_URL",
     "ollama": "OLLAMA_BASE_URL",
@@ -101,6 +109,7 @@ DEFAULT_BASE_URLS: Dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "anthropic": "https://api.anthropic.com",
     "openai": "https://api.openai.com/v1",
+    "venice": "https://api.venice.ai/api/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     "nous": "https://inference-api.nousresearch.com/v1",
     "ollama": "http://localhost:11434/v1",
@@ -584,7 +593,7 @@ def _is_codex_configured(loaded: Dict[str, Any]) -> bool:
 def has_configured_llm(cfg: Optional[Dict[str, Any]] = None) -> bool:
     """Return True if any API key (env or saved config) or configured local endpoint exists."""
     loaded = _normalize_config_dict(cfg) if cfg is not None else load_config()
-    for prov in ("gemini", "anthropic", "openai", "openrouter", "nous"):
+    for prov in ("gemini", "anthropic", "openai", "venice", "openrouter", "nous"):
         _, env_val = _env_api_key_info(prov)
         if env_val or loaded["keys"].get(prov):
             return True
