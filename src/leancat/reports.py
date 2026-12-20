@@ -84,6 +84,10 @@ ROOTBIT_RULES = frozenset({
     "RB-001", "RB-002", "RB-003", "RB-004",
     "RB-005", "RB-006", "RB-007", "RB-008",
 })
+RATTLE_RULES = frozenset({
+    "RAT-001", "RAT-002", "RAT-003", "RAT-004",
+    "RAT-005", "RAT-006", "RAT-007", "RAT-008",
+})
 
 
 def _format_loss_usd(val: Any) -> str:
@@ -104,8 +108,28 @@ def _format_loss_usd(val: Any) -> str:
     return text if text else "N/A"
 
 
+def _count_field(mapping: Dict[str, Any], primary: str, fallback: str) -> int:
+    val = mapping.get(primary)
+    if isinstance(val, (list, tuple, set, dict)):
+        return len(val)
+    if val is not None:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            pass
+    fb = mapping.get(fallback)
+    if isinstance(fb, (list, tuple, set, dict)):
+        return len(fb)
+    try:
+        return int(fb or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _sarif_rule_tags(rule_id: str) -> List[str]:
     upper = rule_id.upper()
+    if upper.startswith("RAT-"):
+        return ["solana", "rattle", "formal-verification", "security"]
     if upper.startswith("RB-"):
         return ["solana", "rootbit", "formal-verification", "security"]
     if upper.startswith("CONTRACT-"):
@@ -125,6 +149,13 @@ def _sarif_rule_tags(rule_id: str) -> List[str]:
 
 def _sarif_rule_help(rule_id: str, category: str) -> str:
     upper = rule_id.upper()
+    if upper.startswith("RAT-"):
+        return (
+            f"LEAN CAT Rattle Solana security rule {rule_id} ({category}). "
+            "Enforce proven requires/ensures/#[total] receipts, explicit extern/syscall account checks, "
+            "non-zeroing error returns, checked arithmetic bounds, AnTT soundness hygiene, safe stack/unsafe usage, "
+            "economic slippage/oracle guards, and non-vacuous preconditions."
+        )
     if upper.startswith("RB-"):
         return (
             f"LEAN CAT Rootbit Solana DSL security rule {rule_id} ({category}). "
@@ -277,7 +308,7 @@ def render_markdown_report(
     langs = target.get("languages") or ["rust"]
     stack_label = " + ".join(str(lang).upper() for lang in langs)
     framework_label = resolve_framework_label(audit_report)
-    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit"):
+    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit", "Rattle"):
         stack_label += f" ({framework_label.upper()})"
     if lean_sum.get("uses_lean_svm"):
         stack_label += " (LEAN-SVM SOLANA)"
@@ -366,6 +397,23 @@ def render_markdown_report(
             if prog_labels:
                 lines.append("- **Rootbit Programs:** " + ", ".join(prog_labels))
                 lines.append("")
+
+    rat_sum = audit_report.get("rattle")
+    if isinstance(rat_sum, dict) and _count_field(rat_sum, "files", "rattle_file_count") > 0:
+        rat_files = _count_field(rat_sum, "files", "rattle_file_count")
+        rat_fns = _count_field(rat_sum, "functions", "function_count")
+        rat_contracts = _count_field(rat_sum, "contracts", "contract_count")
+        rat_externs = _count_field(rat_sum, "externs", "extern_count")
+        rat_unsafe = _count_field(rat_sum, "unsafe_blocks", "unsafe_count")
+        rat_receipts = _count_field(rat_sum, "receipts", "receipt_count")
+        lines.extend([
+            "### Rattle Solana Kernel Metrics",
+            "",
+            "| Files | Functions | Contracts | Externs | Unsafe Blocks | Receipts |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"| {rat_files} | {rat_fns} | **{rat_contracts}** | {rat_externs} | {rat_unsafe} | {rat_receipts} |",
+            "",
+        ])
 
     aeneas_readiness = audit_report.get("aeneas_readiness")
     if isinstance(aeneas_readiness, dict) and int(aeneas_readiness.get("total_functions", 0) or 0) > 0:
@@ -676,7 +724,7 @@ def render_markdown_report(
     lines.append(f"## {sec_num}. Security Audit Findings & Recommendations")
     lines.append("")
     if not findings:
-        lines.append("No deterministic vulnerabilities were flagged by the active Solana/Anchor, Rootbit, and Lean 4 rule set.")
+        lines.append("No deterministic vulnerabilities were flagged by the active Solana/Anchor, Rootbit, Rattle, and Lean 4 rule set.")
         lines.append("")
     else:
         for f in findings:
@@ -731,11 +779,16 @@ def render_markdown_report(
     if fv_proposal is not None:
         triage = fv_proposal["triage"]
         lang_set = {str(lang).lower() for lang in langs}
-        if "rootbit" in lang_set and "rust" not in lang_set:
-            patch_lang_md = "Rootbit"
-            ir_lang_md = "Rootbit"
-        elif "rootbit" in lang_set and "rust" in lang_set:
-            patch_lang_md = "Source (Rust / Rootbit)"
+        present_src = [
+            lbl
+            for key, lbl in (("rust", "Rust"), ("rootbit", "Rootbit"), ("rattle", "Rattle"))
+            if key in lang_set
+        ]
+        if len(present_src) == 1:
+            patch_lang_md = present_src[0]
+            ir_lang_md = present_src[0]
+        elif len(present_src) > 1:
+            patch_lang_md = "Source (" + " / ".join(present_src) + ")"
             ir_lang_md = "workspace"
         else:
             patch_lang_md = "Rust"
@@ -873,7 +926,7 @@ def render_terminal_audit(view: View, audit_report: Dict[str, Any]) -> None:
     langs = target.get("languages") or ["rust"]
     stack_label = " + ".join(l.upper() for l in langs)
     framework_label = resolve_framework_label(audit_report)
-    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit"):
+    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit", "Rattle"):
         stack_label += f" ({framework_label.upper()})"
     if lean_sum.get("uses_lean_svm"):
         stack_label += " (LEAN-SVM SOLANA)"
@@ -934,6 +987,21 @@ def render_terminal_audit(view: View, audit_report: Dict[str, Any]) -> None:
             f"Rootbit DSL: {rb_files} file(s) · {rb_prog_cnt} program(s) · "
             f"{rb_accts} account(s) · {rb_contracts} contract(s) · "
             f"{rb_invokes} invoke(s) · {rb_closes} close(s)",
+            "blue",
+            2,
+        )
+    rat_sum = audit_report.get("rattle")
+    if isinstance(rat_sum, dict) and _count_field(rat_sum, "files", "rattle_file_count") > 0:
+        rat_files = _count_field(rat_sum, "files", "rattle_file_count")
+        rat_fns = _count_field(rat_sum, "functions", "function_count")
+        rat_contracts = _count_field(rat_sum, "contracts", "contract_count")
+        rat_externs = _count_field(rat_sum, "externs", "extern_count")
+        rat_unsafe = _count_field(rat_sum, "unsafe_blocks", "unsafe_count")
+        rat_receipts = _count_field(rat_sum, "receipts", "receipt_count")
+        view.para(
+            f"Rattle (.rt): {rat_files} file(s) · {rat_fns} fn(s) · "
+            f"{rat_contracts} contract(s) · {rat_externs} extern(s) · "
+            f"{rat_unsafe} unsafe · {rat_receipts} receipt(s)",
             "blue",
             2,
         )
@@ -1122,9 +1190,14 @@ def render_terminal_proposal(
     prop_langs = {
         str(x).lower() for x in ((proposal.get("target") or {}).get("languages") or [])
     }
-    if "rootbit" in prop_langs and "rust" not in prop_langs:
-        patch_only_lbl = "Rootbit-only"
-    elif "rootbit" in prop_langs and "rust" in prop_langs:
+    present_prop = [
+        lbl
+        for key, lbl in (("rust", "Rust"), ("rootbit", "Rootbit"), ("rattle", "Rattle"))
+        if key in prop_langs
+    ]
+    if len(present_prop) == 1:
+        patch_only_lbl = f"{present_prop[0]}-only"
+    elif len(present_prop) > 1:
         patch_only_lbl = "source-only"
     else:
         patch_only_lbl = "Rust-only"
@@ -1874,3 +1947,94 @@ def render_terminal_bench(view: View, bench_result: Dict[str, Any]) -> None:
             f"All {total_cases} benchmark case(s) classified cleanly (0 false negatives, 0 false positives).",
             "green",
         )
+
+
+def render_terminal_equiv(view: View, equiv_result: Dict[str, Any]) -> None:
+    """Display cross-language Lean 4 equivalence check results cleanly in the terminal."""
+    data = equiv_result if isinstance(equiv_result, dict) else {}
+    verdict = safe(data.get("verdict") or "UNKNOWN")
+    left = data.get("left") if isinstance(data.get("left"), dict) else {}
+    right = data.get("right") if isinstance(data.get("right"), dict) else {}
+    left_k = left.get("kernel") if isinstance(left.get("kernel"), dict) else {}
+    right_k = right.get("kernel") if isinstance(right.get("kernel"), dict) else {}
+    comparison = data.get("comparison") if isinstance(data.get("comparison"), dict) else {}
+
+    left_lbl = f"{safe(left.get('language') or left_k.get('language') or '?')}:{safe(left.get('filename') or left.get('path') or left.get('target') or '?')}"
+    right_lbl = f"{safe(right.get('language') or right_k.get('language') or '?')}:{safe(right.get('filename') or right.get('path') or right.get('target') or '?')}"
+    verdict_upper = verdict.upper()
+    tone = (
+        "green"
+        if "EQUIVALENT" in verdict_upper
+        else ("amber" if "DIVERGENCE" in verdict_upper else "red")
+    )
+    view.header(
+        "CROSS-LANGUAGE EQUIVALENCE (LEAN 4)",
+        f"{left_lbl}  <=>  {right_lbl}",
+    )
+    view.para(f"Verdict: {verdict}", tone, 2)
+    left_fam = safe(
+        left_k.get("family")
+        or left_k.get("operation_family")
+        or left.get("family")
+        or left.get("operation_family")
+        or "unknown"
+    )
+    right_fam = safe(
+        right_k.get("family")
+        or right_k.get("operation_family")
+        or right.get("family")
+        or right.get("operation_family")
+        or "unknown"
+    )
+    left_fn = safe(
+        left_k.get("fn_name")
+        or left_k.get("function")
+        or left.get("fn_name")
+        or left.get("function")
+        or "?"
+    )
+    right_fn = safe(
+        right_k.get("fn_name")
+        or right_k.get("function")
+        or right.get("fn_name")
+        or right.get("function")
+        or "?"
+    )
+    view.para(
+        f"Left:  {left_fn} [{left_fam}]  ·  Right: {right_fn} [{right_fam}]",
+        "white",
+        2,
+    )
+    if data.get("lean_toolchain"):
+        view.para(f"Toolchain: {safe(data['lean_toolchain'])}", "gray", 2)
+    div_reasons = comparison.get("divergence_reasons")
+    if isinstance(div_reasons, list) and div_reasons:
+        for reason in div_reasons:
+            if str(reason).strip():
+                view.para(f"Divergence: {safe(reason)}", "amber", 2)
+    else:
+        summary = data.get("summary") or data.get("divergence_reason") or data.get("reason")
+        if summary:
+            view.para(safe(summary), "white", 2)
+    witness = (
+        comparison.get("witness")
+        if comparison.get("witness") is not None
+        else (data.get("counterexample") or data.get("witness"))
+    )
+    if witness:
+        if isinstance(witness, dict):
+            w_str = ", ".join(f"{safe(k)}={safe(v)}" for k, v in witness.items())
+        else:
+            w_str = safe(witness)
+        view.para(f"Counterexample witness: {w_str}", "amber", 2)
+    results = [r for r in (data.get("results") or []) if isinstance(r, dict)]
+    if results:
+        view.write()
+        for item in results:
+            st = safe(item.get("status") or "unknown").upper()
+            st_tone = "green" if st == "PROVED" else "amber"
+            view.para(f"{st}  {safe(item.get('theorem') or '')}", st_tone, 2)
+            if item.get("conclusion") or item.get("summary"):
+                view.para(safe(item.get("conclusion") or item.get("summary")), "white", 4)
+            axioms = [safe(a) for a in (item.get("axioms") or []) if str(a).strip()]
+            view.para("Axioms: " + (", ".join(axioms) if axioms else "none"), "gray", 4)

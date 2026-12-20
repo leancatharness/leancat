@@ -26,6 +26,7 @@ FRAMEWORK_LABELS: Dict[str, str] = {
     "mixed": "Mixed Solana",
     "lean4": "Lean 4",
     "rootbit": "Rootbit",
+    "rattle": "Rattle",
     "rust": "Rust",
 }
 
@@ -72,10 +73,15 @@ def _e(value: Any) -> str:
 def _resolve_patch_lang_labels(languages: Sequence[Any]) -> Tuple[str, str]:
     """Return (language_name, short_only_label) for patch-only triage copy."""
     langs = {str(x).lower() for x in (languages or []) if str(x).strip()}
-    if "rootbit" in langs and "rust" not in langs:
-        return "Rootbit", "Rootbit-only"
-    if "rootbit" in langs and "rust" in langs:
-        return "Rust / Rootbit", "patch-only"
+    present = [
+        lbl
+        for key, lbl in (("rust", "Rust"), ("rootbit", "Rootbit"), ("rattle", "Rattle"))
+        if key in langs
+    ]
+    if len(present) == 1:
+        return present[0], f"{present[0]}-only"
+    if len(present) > 1:
+        return " / ".join(present), "patch-only"
     return "Rust", "Rust-only"
 
 
@@ -484,7 +490,7 @@ def _render_findings_section(findings: List[Dict[str, Any]], by_sev: Dict[str, A
     if not findings:
         body = (
             '<div class="empty-box empty-clean">'
-            "<strong>Zero vulnerabilities flagged</strong> by the active deterministic Solana/Anchor, Rootbit, and Lean 4 rule set."
+            "<strong>Zero vulnerabilities flagged</strong> by the active deterministic Solana/Anchor, Rootbit, Rattle, and Lean 4 rule set."
             "</div>"
         )
     else:
@@ -511,9 +517,13 @@ def _render_findings_section(findings: List[Dict[str, Any]], by_sev: Dict[str, A
                 '<span class="fv-badge fv-lean">LEAN 4 TARGET</span>'
                 if fv_rec == "verify_in_lean"
                 else (
-                    '<span class="fv-badge fv-patch">PATCH IN ROOTBIT</span>'
-                    if rule_id.upper().startswith("RB-")
-                    else '<span class="fv-badge fv-patch">PATCH IN RUST</span>'
+                    '<span class="fv-badge fv-patch">PATCH IN RATTLE</span>'
+                    if rule_id.upper().startswith("RAT-")
+                    else (
+                        '<span class="fv-badge fv-patch">PATCH IN ROOTBIT</span>'
+                        if rule_id.upper().startswith("RB-")
+                        else '<span class="fv-badge fv-patch">PATCH IN RUST</span>'
+                    )
                 )
             )
 
@@ -665,9 +675,13 @@ def _render_roadmap_section(roadmap: Dict[str, Any], sec_num: str) -> str:
                     '<span class="fv-badge fv-lean">LEAN 4</span>'
                     if fv_rec == "verify_in_lean"
                     else (
-                        '<span class="fv-badge fv-patch">ROOTBIT</span>'
-                        if rule_id.upper().startswith("RB-")
-                        else '<span class="fv-badge fv-patch">RUST</span>'
+                        '<span class="fv-badge fv-patch">RATTLE</span>'
+                        if rule_id.upper().startswith("RAT-")
+                        else (
+                            '<span class="fv-badge fv-patch">ROOTBIT</span>'
+                            if rule_id.upper().startswith("RB-")
+                            else '<span class="fv-badge fv-patch">RUST</span>'
+                        )
                     )
                 )
                 li_parts.append(
@@ -1145,7 +1159,7 @@ def render_html_report(
     langs = [str(x).upper() for x in (target.get("languages") or ["rust"])]
     stack_label = " + ".join(langs)
     framework_label = resolve_framework_label(audit_report)
-    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit"):
+    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit", "Rattle"):
         stack_label += f" ({framework_label.upper()})"
     if lean_sum.get("uses_lean_svm"):
         stack_label += " (LEAN-SVM SOLANA)"
@@ -1232,6 +1246,38 @@ def render_html_report(
             f"{progs_html}"
             "</div>"
         )
+
+    rattle_card = ""
+    rat_sum = audit_report.get("rattle")
+    if isinstance(rat_sum, dict):
+        def _rat_cnt(primary: str, fallback: str) -> int:
+            v = rat_sum.get(primary)
+            if isinstance(v, (list, tuple, set, dict)):
+                return len(v)
+            if v is not None:
+                return int(v)
+            fb = rat_sum.get(fallback)
+            return len(fb) if isinstance(fb, (list, tuple, set, dict)) else int(fb or 0)
+        rat_files = _rat_cnt("files", "rattle_file_count")
+        if rat_files > 0:
+            rat_fns = _rat_cnt("functions", "function_count")
+            rat_contracts = _rat_cnt("contracts", "contract_count")
+            rat_externs = _rat_cnt("externs", "extern_count")
+            rat_unsafe = _rat_cnt("unsafe_blocks", "unsafe_count")
+            rat_receipts = _rat_cnt("receipts", "receipt_count")
+            rattle_card = (
+                '<div class="subpanel">'
+                '<div class="subpanel-title">Rattle Solana Kernel Summary '
+                '<span class="pill pill-lean">RATTLE .RT</span></div>'
+                '<div class="metric-inline-grid">'
+                f'<div><span class="m-k">Files</span><span class="m-v">{rat_files}</span></div>'
+                f'<div><span class="m-k">Functions</span><span class="m-v">{rat_fns}</span></div>'
+                f'<div><span class="m-k">Contracts</span><span class="m-v {"text-ok" if rat_contracts else ""}">{rat_contracts}</span></div>'
+                f'<div><span class="m-k">Externs</span><span class="m-v {"text-warn" if rat_externs else ""}">{rat_externs}</span></div>'
+                f'<div><span class="m-k">Unsafe Blocks</span><span class="m-v {"text-bad" if rat_unsafe else "text-ok"}">{rat_unsafe}</span></div>'
+                f'<div><span class="m-k">Receipts</span><span class="m-v">{rat_receipts}</span></div>'
+                "</div></div>"
+            )
 
     passes = llm.get("passes") if isinstance(llm, dict) else None
     llm_card = ""
@@ -2236,6 +2282,7 @@ a:hover {{ text-decoration: underline; }}
     </div>
     {lean_card}
     {rootbit_card}
+    {rattle_card}
     {aeneas_card}
     {llm_card}
     {spec_html}

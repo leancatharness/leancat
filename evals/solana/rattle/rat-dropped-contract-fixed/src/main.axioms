@@ -1,0 +1,10 @@
+{
+  "verdict": ":verified",
+  "source": "src/main.rt",
+  "sha256": "cab7db55a811b6a6070f83dd2a3c4a0b8719a7cb73fb6444ca888ef632aba04e",
+  "source_hashes": {
+    "src/main.rt": "cab7db55a811b6a6070f83dd2a3c4a0b8719a7cb73fb6444ca888ef632aba04e"
+  },
+  "holes": 0,
+  "axioms": []
+}

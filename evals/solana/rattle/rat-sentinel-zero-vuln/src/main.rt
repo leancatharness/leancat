@@ -1,0 +1,18 @@
+pub fn run(args: [u64; 5], state: [u64; 2]) -> [u64; 2] {
+    let op = args[1];
+    let x = args[2];
+    let v = state[1];
+    if args[0] != 1 || op >= 2 || v > 10000 {
+        return [0; 2];
+    }
+    if x == 0 || x > 10000 {
+        return [0; 2];
+    }
+    if op == 0 {
+        return [42, v + x];
+    }
+    if v < x {
+        return [0; 2];
+    }
+    [42, v - x]
+}

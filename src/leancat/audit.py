@@ -13,6 +13,8 @@ from leancat.analyze.exploit_detectors import run_exploit_detectors
 from leancat.analyze.lean_detectors import run_lean_detectors
 from leancat.analyze.lean_parser import LeanIR, parse_lean_ir
 from leancat.analyze.native_solana import analyze_native_solana
+from leancat.analyze.rattle_detectors import RATTLE_RULE_TAXONOMY, run_rattle_detectors
+from leancat.analyze.rattle_parser import RattleIR, parse_rattle_ir
 from leancat.analyze.rootbit_detectors import ROOTBIT_RULE_TAXONOMY, run_rootbit_detectors
 from leancat.analyze.rootbit_parser import RootbitIR, parse_rootbit_ir
 from leancat.analyze.rust_parser import ProgramIR, parse_program_ir
@@ -53,6 +55,7 @@ def _infer_deterministic_spec(
     ir: ProgramIR,
     lean_ir: Optional[LeanIR] = None,
     rootbit_ir: Optional[RootbitIR] = None,
+    rattle_ir: Optional[RattleIR] = None,
 ) -> Tuple[str, List[str]]:
     if workspace.spec_files:
         bullets: List[str] = []
@@ -105,6 +108,29 @@ def _infer_deterministic_spec(
                 inferred.append(
                     f"Rootbit {contract.kind} ({contract.file}:{contract.line}): `{contract.expr}`."
                 )
+    if rattle_ir and rattle_ir.files:
+        rat_fns = [fn for prog in rattle_ir.programs for fn in prog.functions]
+        rat_contracts = [c for prog in rattle_ir.programs for c in prog.contracts]
+        inferred.append(
+            f"Rattle Solana codebase ({len(rattle_ir.files)} file(s), "
+            f"{len(rat_fns)} function(s), {len(rat_contracts)} native contract clause(s))."
+        )
+        for fn in rat_fns[:8]:
+            tags: List[str] = []
+            if fn.is_entrypoint:
+                tags.append("#[entrypoint]")
+            if fn.is_total:
+                tags.append("#[total]")
+            tag_prefix = (" ".join(tags) + " ") if tags else ""
+            ret_part = f" -> {fn.return_type}" if fn.return_type else ""
+            inferred.append(
+                f"Rattle {tag_prefix}fn `{fn.name}`{ret_part} ({fn.file}:{fn.line}): "
+                f"{len(fn.contracts)} contract(s), {len(fn.extern_calls)} extern call(s)."
+            )
+            for contract in fn.contracts[:4]:
+                inferred.append(
+                    f"Rattle {contract.kind} ({contract.file}:{contract.line}): `{contract.expr}`."
+                )
     return "inferred_from_code", inferred
 
 
@@ -144,6 +170,14 @@ MULTI_ENTITY_RULES = frozenset({
     "RB-006",
     "RB-007",
     "RB-008",
+    "RAT-001",
+    "RAT-002",
+    "RAT-003",
+    "RAT-004",
+    "RAT-005",
+    "RAT-006",
+    "RAT-007",
+    "RAT-008",
 })
 
 NATIVE_RULE_TAXONOMY: Dict[str, Tuple[str, str]] = {
@@ -274,6 +308,10 @@ def _serialize_finding(finding: AuditFinding) -> Dict[str, Any]:
         cwe, taxonomy = ROOTBIT_RULE_TAXONOMY[finding.rule_id]
         raw.setdefault("cwe", cwe)
         raw.setdefault("taxonomy", taxonomy)
+    elif finding.rule_id in RATTLE_RULE_TAXONOMY:
+        cwe, taxonomy = RATTLE_RULE_TAXONOMY[finding.rule_id]
+        raw.setdefault("cwe", cwe)
+        raw.setdefault("taxonomy", taxonomy)
     data = tag_finding_taxonomy(raw)
     skeptic_note = getattr(finding, "skeptic_note", "")
     if skeptic_note:
@@ -295,7 +333,7 @@ def run_security_audit(
     agentic: bool = False,
     agentic_max_steps: int = 4,
 ) -> Tuple[Dict[str, Any], ProgramIR]:
-    """Run deterministic Rust/Solana (static + deep + post-mortem), Rootbit, and Lean 4 audit plus optional multi-pass LLM audit."""
+    """Run deterministic Rust/Solana (static + deep + post-mortem), Rootbit, Rattle, and Lean 4 audit plus optional multi-pass LLM audit."""
     ir = parse_program_ir(workspace.rust_files, workspace.cargo_manifests)
     lean_ir = parse_lean_ir(
         workspace.lean_files,
@@ -308,6 +346,11 @@ def run_security_audit(
     if workspace.rootbit_files or workspace.rootbit_manifests:
         rootbit_ir = parse_rootbit_ir(workspace.rootbit_files, workspace.rootbit_manifests)
     ir.rootbit_ir = rootbit_ir
+
+    rattle_ir: Optional[RattleIR] = None
+    if workspace.rattle_files:
+        rattle_ir = parse_rattle_ir(workspace.rattle_files, workspace.rattle_manifests)
+    ir.rattle_ir = rattle_ir
 
     workspace_graph = build_workspace_graph(ir, workspace.rust_files)
     enrich_ir_with_cross_file_guards(ir, workspace_graph, workspace.rust_files)
@@ -329,28 +372,51 @@ def run_security_audit(
                 workspace.rootbit_manifests,
             )
         )
+    if rattle_ir is not None:
+        findings.extend(
+            run_rattle_detectors(
+                rattle_ir,
+                workspace.rattle_files,
+                workspace.rattle_manifests,
+            )
+        )
     findings.extend(check_contract_alignment(ir, contracts))
     findings = suppress_helper_guarded_findings(findings, ir, workspace_graph)
     findings = _sort_dedupe_and_number(findings)
     ir.rootbit_findings = [f for f in findings if f.rule_id.startswith("RB-")]
+    ir.rattle_findings = [f for f in findings if f.rule_id.startswith("RAT-")]
 
     raw_matched_exploits = retrieve_relevant_exploits(ir, workspace)
     matched_exploits = [_compact_matched_exploit(pb) for pb in raw_matched_exploits]
 
     aeneas_readiness = analyze_aeneas_readiness(ir)
     framework = str(native_summary.get("framework") or "")
-    if not ir.files and lean_ir and lean_ir.files and not (rootbit_ir and rootbit_ir.files):
+    if (
+        not ir.files
+        and lean_ir
+        and lean_ir.files
+        and not (rootbit_ir and rootbit_ir.files)
+        and not (rattle_ir and rattle_ir.files)
+    ):
         framework = "lean4"
+    elif not ir.files and rattle_ir and rattle_ir.files and not (rootbit_ir and rootbit_ir.files):
+        framework = "rattle"
     elif not ir.files and rootbit_ir and rootbit_ir.files:
         framework = "rootbit"
     elif not framework:
         framework = (
             "anchor"
             if ir.uses_anchor
-            else ("rootbit" if (rootbit_ir and rootbit_ir.files) else "rust")
+            else (
+                "rattle"
+                if (rattle_ir and rattle_ir.files)
+                else ("rootbit" if (rootbit_ir and rootbit_ir.files) else "rust")
+            )
         )
 
-    spec_source, spec_items = _infer_deterministic_spec(workspace, ir, lean_ir, rootbit_ir)
+    spec_source, spec_items = _infer_deterministic_spec(
+        workspace, ir, lean_ir, rootbit_ir, rattle_ir
+    )
 
     llm_meta: Dict[str, Any] = {"enabled": False, "provider": None, "model": None}
     if allow_model_input:
@@ -390,6 +456,7 @@ def run_security_audit(
             findings.extend(llm_findings)
             findings = _sort_dedupe_and_number(findings)
             ir.rootbit_findings = [f for f in findings if f.rule_id.startswith("RB-")]
+            ir.rattle_findings = [f for f in findings if f.rule_id.startswith("RAT-")]
 
     counts = Counter(f.severity for f in findings)
     fv_flagged = sum(1 for f in findings if f.fv_recommendation == "verify_in_lean")
@@ -411,6 +478,36 @@ def run_security_audit(
         rb_raw["closes"] = int(rb_raw.get("close_count", 0))
         rb_raw["languages"] = list(workspace.languages)
         rootbit_summary = rb_raw
+
+    rattle_summary: Optional[Dict[str, Any]] = None
+    if rattle_ir is not None and rattle_ir.files:
+        rat_raw = dict(rattle_ir.summary_dict())
+        rat_raw["file_paths"] = (
+            list(rat_raw["files"]) if isinstance(rat_raw.get("files"), list) else sorted(rattle_ir.files.keys())
+        )
+        if isinstance(rat_raw.get("functions"), list):
+            rat_raw["function_details"] = list(rat_raw["functions"])
+        if isinstance(rat_raw.get("receipts"), list):
+            rat_raw["receipt_details"] = list(rat_raw["receipts"])
+        rat_raw["files"] = int(rat_raw.get("rattle_file_count", len(rattle_ir.files)))
+        rat_raw["functions"] = int(
+            rat_raw.get("function_count", sum(len(p.functions) for p in rattle_ir.programs))
+        )
+        rat_raw["contracts"] = int(
+            rat_raw.get("contract_count", sum(len(p.contracts) for p in rattle_ir.programs))
+        )
+        rat_raw["externs"] = int(
+            rat_raw.get("extern_count", sum(len(p.externs) for p in rattle_ir.programs))
+        )
+        rat_raw["unsafe_blocks"] = int(
+            rat_raw.get(
+                "unsafe_blocks",
+                sum(len(fn.unsafe_blocks) for p in rattle_ir.programs for fn in p.functions),
+            )
+        )
+        rat_raw["receipts"] = int(rat_raw.get("receipt_count", len(rattle_ir.receipts)))
+        rat_raw["languages"] = list(workspace.languages)
+        rattle_summary = rat_raw
 
     report: Dict[str, Any] = {
         "format": "leancat.audit.v1",
@@ -452,6 +549,8 @@ def run_security_audit(
     }
     if rootbit_summary is not None:
         report["rootbit"] = rootbit_summary
+    if rattle_summary is not None:
+        report["rattle"] = rattle_summary
     report["audit_sha256"] = fingerprint(
         {k: v for k, v in report.items() if k != "audit_sha256"}
     )

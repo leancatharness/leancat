@@ -393,9 +393,9 @@ class AeneasImplAndBenchTests(unittest.TestCase):
         self.assertNotIn(str(ROOT), serialized)
 
         summary = bench["summary"]
-        self.assertEqual(summary["total_cases"], 72)
-        self.assertEqual(summary["tp"], 35)
-        self.assertEqual(summary["tn"], 37)
+        self.assertEqual(summary["total_cases"], 84)
+        self.assertEqual(summary["tp"], 41)
+        self.assertEqual(summary["tn"], 43)
         self.assertEqual(summary["fp"], 0)
         self.assertEqual(summary["fn"], 0)
         self.assertEqual(summary["recall"], 1.0)

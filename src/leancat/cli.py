@@ -14,6 +14,7 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from leancat.analyze.rattle_parser import check_rattle_toolchain
 from leancat.analyze.rootbit_parser import check_rootbit_toolchain
 from leancat.analyze.rust_parser import parse_program_ir
 from leancat.audit import run_security_audit
@@ -47,6 +48,7 @@ from leancat.config import (
     set_provider_config,
     unset_provider_config,
 )
+from leancat.equivalence import run_equivalence_check
 from leancat.html_report import render_html_report
 from leancat.ingest import AuditWorkspace, ingest_target, is_github_url
 from leancat.mcp import (
@@ -54,6 +56,7 @@ from leancat.mcp import (
     SUPPORTED_MCP_SKILLS,
     render_hermes_skill,
     render_mcp_client_config,
+    render_rattle_skill,
     serve_mcp_stdio,
 )
 from leancat.poc import SUPPORTED_HARNESSES, generate_poc_suite, write_poc_files
@@ -72,6 +75,7 @@ from leancat.reports import (
     render_terminal_audit,
     render_terminal_bench,
     render_terminal_contracts,
+    render_terminal_equiv,
     render_terminal_exploits,
     render_terminal_finding_detail,
     render_terminal_poc,
@@ -206,7 +210,7 @@ def _render_config(view: View, cfg_view: Dict[str, Any]) -> None:
 
 
 def _attach_rootbit_doctor(report: Dict[str, Any]) -> Dict[str, Any]:
-    """Attach optional read-only Rootbit toolchain diagnostics to a doctor report."""
+    """Attach optional read-only Rootbit & Rattle toolchain diagnostics to a doctor report."""
     enriched = dict(report)
     if "rootbit" not in enriched:
         try:
@@ -216,6 +220,19 @@ def _attach_rootbit_doctor(report: Dict[str, Any]) -> Dict[str, Any]:
                 "rootbit_installed": False,
                 "rootbit_path": None,
                 "z3_available": False,
+                "error": scrub_secrets(str(exc)),
+            }
+    if "rattle" not in enriched:
+        try:
+            enriched["rattle"] = check_rattle_toolchain()
+        except Exception as exc:
+            enriched["rattle"] = {
+                "rattlec_installed": False,
+                "rattlec_path": None,
+                "rattler_installed": False,
+                "rattler_path": None,
+                "antt_installed": False,
+                "antt_path": None,
                 "error": scrub_secrets(str(exc)),
             }
     return enriched
@@ -282,6 +299,17 @@ def _render_doctor(view: View, report: Dict[str, Any]) -> None:
             view.para("Z3 (py)    OK · available for Rootbit", "green", 4)
         else:
             view.para("Z3 (py)    not installed (optional)", "gray", 4)
+
+    rat_tc = report.get("rattle")
+    if isinstance(rat_tc, dict):
+        if rat_tc.get("rattlec_installed"):
+            view.para(f"Rattlec    OK · {rat_tc.get('rattlec_path') or 'installed'}", "green", 4)
+        else:
+            view.para("Rattlec    not installed (optional; native parser + Lean 4 active)", "gray", 4)
+        if rat_tc.get("antt_installed"):
+            view.para(f"AnTT       OK · {rat_tc.get('antt_path') or 'installed'}", "green", 4)
+        else:
+            view.para("AnTT       not installed (optional)", "gray", 4)
 
     view.write()
     view.para("CONNECTED PROVIDERS", "blue", 2)
@@ -1511,7 +1539,7 @@ def console(
                             show_next_steps("graph")
                     elif verb == "poc":
                         popts = _parse_console_poc_flags(arg)
-                        poc_suite = generate_poc_suite(
+                        poc_suite = _generate_filtered_poc_suite(
                             audit_report,
                             finding_ids=popts["finding_ids"],
                             harness=popts["harness"],
@@ -1967,6 +1995,10 @@ def _run_mcp_command(args: argparse.Namespace) -> int:
     if args.print_skill:
         if args.print_skill == "hermes":
             sys.stdout.write(render_hermes_skill())
+            sys.stdout.flush()
+            return 0
+        if args.print_skill == "rattle":
+            sys.stdout.write(render_rattle_skill())
             sys.stdout.flush()
             return 0
         raise ValueError(
@@ -2435,6 +2467,48 @@ def _run_graph_command(args: argparse.Namespace) -> int:
         ws.cleanup()
 
 
+def _generate_filtered_poc_suite(
+    report: Dict[str, Any],
+    *,
+    finding_ids: Optional[List[str]] = None,
+    harness: str = "litesvm",
+) -> Dict[str, Any]:
+    """Generate Rust exploit PoC harnesses while skipping non-Rust DSL (RB-* / RAT-*) findings."""
+    raw_findings = list(report.get("findings") or [])
+    skipped_rb = 0
+    skipped_rat = 0
+    eligible: List[Dict[str, Any]] = []
+    for finding in raw_findings:
+        if isinstance(finding, dict):
+            rid_upper = str(finding.get("rule_id") or "").strip().upper()
+            if rid_upper.startswith("RB-"):
+                skipped_rb += 1
+                continue
+            if rid_upper.startswith("RAT-"):
+                skipped_rat += 1
+                continue
+        eligible.append(finding)
+    poc_report = dict(report)
+    poc_report["findings"] = eligible
+    poc_suite = generate_poc_suite(
+        poc_report,
+        finding_ids=finding_ids,
+        harness=harness,
+    )
+    if not (poc_suite.get("pocs") or []) and (skipped_rb > 0 or skipped_rat > 0):
+        parts: List[str] = []
+        if skipped_rb > 0:
+            parts.append(f"{skipped_rb} Rootbit RB-*")
+        if skipped_rat > 0:
+            parts.append(f"{skipped_rat} Rattle RAT-*")
+        poc_suite = dict(poc_suite)
+        poc_suite["note"] = (
+            "Rust exploit PoC harnesses are not generated for non-Rust DSL findings "
+            f"(skipped {' and '.join(parts)} finding(s); use `leancat verify` for Lean 4 formal verification)."
+        )
+    return poc_suite
+
+
 def _run_poc_command(args: argparse.Namespace) -> int:
     ws = ingest_target(
         args.targets,
@@ -2446,7 +2520,7 @@ def _run_poc_command(args: argparse.Namespace) -> int:
     try:
         report, _ir = run_security_audit(ws, allow_model_input=False)
         finding_ids = _normalize_finding_ids(args.finding)
-        poc_suite = generate_poc_suite(
+        poc_suite = _generate_filtered_poc_suite(
             report,
             finding_ids=finding_ids,
             harness=args.harness,
@@ -2468,6 +2542,20 @@ def _run_poc_command(args: argparse.Namespace) -> int:
         return 0
     finally:
         ws.cleanup()
+
+
+def _run_equiv_command(args: argparse.Namespace) -> int:
+    result = run_equivalence_check(
+        args.left,
+        args.right,
+        fn_name=args.fn,
+        verify_lean=not bool(args.no_verify_lean),
+    )
+    if args.json:
+        write_json(result, None)
+    else:
+        render_terminal_equiv(View(), result)
+    return 0
 
 
 def _run_verify_command(args: argparse.Namespace) -> int:
@@ -2760,6 +2848,21 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--json", action="store_true", help="print verification result as JSON")
     verify_cmd.add_argument("--force", action="store_true")
 
+    # Cross-language Lean 4 equivalence checker (.rt / .root / .rs)
+    equiv_cmd = commands.add_parser(
+        "equiv",
+        help="prove cross-language Lean 4 equivalence or concrete divergence across Rattle (.rt), Rootbit (.root), and Rust (.rs)",
+    )
+    equiv_cmd.add_argument("left", help="path to left .rt, .root, or .rs source file")
+    equiv_cmd.add_argument("right", help="path to right .rt, .root, or .rs source file")
+    equiv_cmd.add_argument("--fn", default=None, metavar="NAME", help="optional function/kernel name to target")
+    equiv_cmd.add_argument(
+        "--no-verify-lean",
+        action="store_true",
+        help="synthesize Lean 4 equivalence model without invoking lean",
+    )
+    equiv_cmd.add_argument("--json", action="store_true", help="print equivalence report as JSON (leancat.equiv.v1)")
+
     # GitHub Actions / CI Gate Mode
     ci_cmd = commands.add_parser(
         "ci",
@@ -3038,6 +3141,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _run_approve_fv_command(args)
         if args.command == "verify":
             return _run_verify_command(args)
+        if args.command == "equiv":
+            return _run_equiv_command(args)
         if args.command == "ci":
             return _run_ci_command(args)
         if args.command == "aeneas":

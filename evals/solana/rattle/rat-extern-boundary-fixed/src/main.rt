@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+
+use sol::{AccountInfo, Pubkey, ProgramResult, find_program_address};
+
+extern "sol" {
+    fn sol_invoke_signed(ix_ptr: u64, accounts_ptr: u64, seeds_ptr: u64) -> u64;
+    fn sol_write_u64(account: &mut AccountInfo, offset: u64, value: u64) -> u64;
+}
+
+#[entrypoint]
+pub fn withdraw_vault(
+    program_id: &Pubkey,
+    authority: &AccountInfo,
+    vault: &mut AccountInfo,
+    amount: u64,
+) -> ProgramResult
+requires {
+    amount >= 1 ∧ amount <= 1000000
+}
+ensures [authorized_debit] {
+    authority.is_signer ∧ vault.owner == *program_id ∧ vault.is_writable
+}
+{
+    if !authority.is_signer {
+        return Err(10);
+    }
+    if vault.owner != *program_id {
+        return Err(11);
+    }
+    if !vault.is_writable {
+        return Err(12);
+    }
+    let (expected_pda, _bump) = find_program_address(&[b"vault", authority.key.as_ref()], program_id);
+    if vault.key != expected_pda || vault.authority != authority.key {
+        return Err(13);
+    }
+    if amount == 0 || amount > 1000000 {
+        return Err(14);
+    }
+    let current = vault.balance;
+    if current < amount {
+        return Err(15);
+    }
+    let next_balance = current - amount;
+    let _ = sol_write_u64(vault, 8, next_balance);
+    let _ = sol_invoke_signed(amount, vault.key_ptr, expected_pda.as_u64());
+    Ok(())
+}

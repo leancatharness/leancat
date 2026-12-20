@@ -120,19 +120,33 @@ def _has_rootbit_sources(audit_report: Dict[str, Any]) -> bool:
     ) > 0
 
 
+def _has_rattle_sources(audit_report: Dict[str, Any]) -> bool:
+    langs = [str(x).lower() for x in ((audit_report.get("target") or {}).get("languages") or [])]
+    if "rattle" in langs:
+        return True
+    rat_sum = audit_report.get("rattle")
+    if not isinstance(rat_sum, dict):
+        return False
+    files_val = rat_sum.get("files", rat_sum.get("rattle_file_count", 0))
+    return (len(files_val) if isinstance(files_val, (list, tuple, set, dict)) else int(files_val or 0)) > 0
+
+
 def _pr_framework_label(audit_report: Dict[str, Any]) -> str:
     label = resolve_framework_label(audit_report)
     lean_sum = audit_report.get("lean_summary") or {}
     has_lean = int(lean_sum.get("lean_file_count", 0) or 0) > 0
     has_rootbit = _has_rootbit_sources(audit_report)
+    has_rattle = _has_rattle_sources(audit_report)
     langs = [str(x).lower() for x in ((audit_report.get("target") or {}).get("languages") or [])]
     parts: List[str] = []
     if label:
         parts.append(label)
-    elif "rust" in langs or (not has_lean and not has_rootbit):
-        parts.append("Rust" if (has_lean or has_rootbit) else "Solana Rust")
+    elif "rust" in langs or (not has_lean and not has_rootbit and not has_rattle):
+        parts.append("Rust" if (has_lean or has_rootbit or has_rattle) else "Solana Rust")
     if has_rootbit and not any("rootbit" in p.lower() for p in parts):
         parts.append("Rootbit")
+    if has_rattle and not any("rattle" in p.lower() for p in parts):
+        parts.append("Rattle")
     if has_lean and not any("lean" in p.lower() for p in parts):
         parts.append("Lean 4")
     return " + ".join(parts) if parts else "Solana Rust"
@@ -211,6 +225,24 @@ def render_pr_comment(
                 f"**{wg_prop}** helper guard(s) propagated"
             )
 
+    rat_sum = audit_report.get("rattle")
+    if isinstance(rat_sum, dict):
+        rf_val = rat_sum.get("files", rat_sum.get("rattle_file_count", 0))
+        rf_cnt = len(rf_val) if isinstance(rf_val, (list, tuple, set, dict)) else int(rf_val or 0)
+        if rf_cnt > 0:
+            rfn_val = rat_sum.get("functions", rat_sum.get("function_count", 0))
+            rfn_cnt = len(rfn_val) if isinstance(rfn_val, (list, tuple, set, dict)) else int(rfn_val or 0)
+            rc_val = rat_sum.get("contracts", rat_sum.get("contract_count", 0))
+            rc_cnt = len(rc_val) if isinstance(rc_val, (list, tuple, set, dict)) else int(rc_val or 0)
+            rr_val = rat_sum.get("receipts", rat_sum.get("receipt_count", 0))
+            rr_cnt = len(rr_val) if isinstance(rr_val, (list, tuple, set, dict)) else int(rr_val or 0)
+            lines.append(
+                f"- **Rattle (`.rt`):** **{rf_cnt}** file(s) · "
+                f"**{rfn_cnt}** function(s) · "
+                f"**{rc_cnt}** contract(s) · "
+                f"**{rr_cnt}** receipt(s)"
+            )
+
     lines.extend([
         "",
         "### Severity Summary",
@@ -263,12 +295,13 @@ def render_pr_comment(
 
     langs = [str(x).lower() for x in (target.get("languages") or [])]
     has_rootbit = _has_rootbit_sources(audit_report)
-    is_pure_rootbit = has_rootbit and ("rust" not in langs)
+    has_rattle = _has_rattle_sources(audit_report)
+    is_non_rust_dsl = (has_rootbit or has_rattle) and ("rust" not in langs)
 
-    # Aeneas Rust-to-Lean Readiness (omit on pure-Rootbit targets with no Rust functions)
+    # Aeneas Rust-to-Lean Readiness (omit on pure-Rootbit / pure-Rattle targets with no Rust functions)
     aeneas = audit_report.get("aeneas_readiness")
     has_aeneas_fns = isinstance(aeneas, dict) and int(aeneas.get("total_functions", 0) or 0) > 0
-    if not is_pure_rootbit or has_aeneas_fns:
+    if not is_non_rust_dsl or has_aeneas_fns:
         lines.append("### Aeneas Rust-to-Lean 4 Readiness")
         lines.append("")
         if has_aeneas_fns:
@@ -315,9 +348,14 @@ def render_pr_comment(
         cands = fv_proposal.get("candidates") or []
         triage = fv_proposal.get("triage") or {}
         patch_only = int(triage.get("patch_only_count", 0) or 0)
-        if is_pure_rootbit:
-            patch_lbl = "Rootbit-only"
-        elif has_rootbit and "rust" in langs:
+        present_ci = [
+            lbl
+            for key, lbl in (("rust", "Rust"), ("rootbit", "Rootbit"), ("rattle", "Rattle"))
+            if key in langs
+        ]
+        if len(present_ci) == 1:
+            patch_lbl = f"{present_ci[0]}-only"
+        elif len(present_ci) > 1:
             patch_lbl = "source-only"
         else:
             patch_lbl = "Rust-only"

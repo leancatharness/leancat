@@ -27,11 +27,15 @@ from leancat.analyze.contracts import (
     parse_leancat_contracts,
 )
 from leancat.analyze.detectors import SEVERITY_ORDER
+from leancat.analyze.rattle_parser import check_rattle_toolchain
 from leancat.analyze.rootbit_parser import check_rootbit_toolchain
 from leancat.analyze.rust_parser import parse_program_ir
 from leancat.audit import run_security_audit
+from leancat.common import ROOT
 from leancat.config import doctor_report, scrub_secrets
+from leancat.equivalence import run_equivalence_check
 from leancat.ingest import ingest_target, is_github_url
+from leancat.knowledge.rattle_exploits import RATTLE_EXPLOIT_PATTERNS
 from leancat.knowledge.retriever import search_exploits
 from leancat.knowledge.rootbit_exploits import ROOTBIT_EXPLOIT_PATTERNS
 from leancat.knowledge.solana_exploits import EXPLOIT_PLAYBOOKS
@@ -49,7 +53,7 @@ SUPPORTED_MCP_CLIENTS: Tuple[str, ...] = (
     "hermes",
     "generic",
 )
-SUPPORTED_MCP_SKILLS: Tuple[str, ...] = ("hermes",)
+SUPPORTED_MCP_SKILLS: Tuple[str, ...] = ("hermes", "rattle")
 
 JSONRPC_PARSE_ERROR: int = -32700
 JSONRPC_INVALID_REQUEST: int = -32600
@@ -107,6 +111,7 @@ __all__ = [
     "read_mcp_message",
     "render_hermes_skill",
     "render_mcp_client_config",
+    "render_rattle_skill",
     "serve_mcp_stdio",
     "write_mcp_message",
 ]
@@ -508,16 +513,16 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
     {
         "name": "leancat_audit",
         "description": (
-            "Run LEAN CAT's deterministic read-only Solana Rust, Rootbit (.root), and Lean 4 security audit "
-            "(static, deep IR, post-mortem exploit, cross-file workspace graph, Rootbit RB-001..RB-008, and inline "
-            "@leancat contract alignment detectors) plus formal verification triage."
+            "Run LEAN CAT's deterministic read-only Solana Rust, Rootbit (.root), Rattle (.rt), and Lean 4 security audit "
+            "(static, deep IR, post-mortem exploit, cross-file workspace graph, Rootbit RB-001..RB-008, Rattle RAT-001..RAT-008, "
+            "and inline @leancat contract alignment detectors) plus formal verification triage."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Local path to a Solana Rust/Anchor/Pinocchio, Rootbit (.root), or Lean 4 workspace/file.",
+                    "description": "Local path to a Solana Rust/Anchor/Pinocchio, Rootbit (.root), Rattle (.rt), or Lean 4 workspace/file.",
                 },
                 "include_tests": {
                     "type": "boolean",
@@ -685,7 +690,7 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Local path to a Solana Rust, Rootbit (.root), or Lean 4 workspace/file.",
+                    "description": "Local path to a Solana Rust, Rootbit (.root), Rattle (.rt), or Lean 4 workspace/file.",
                 },
                 "only_theorems": {
                     "type": "array",
@@ -714,6 +719,39 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+        "annotations": dict(_READ_ONLY_ANNOTATIONS),
+    },
+    {
+        "name": "leancat_equiv",
+        "description": (
+            "Run LEAN CAT's cross-language Lean 4 equivalence checker (`leancat.equiv.v1`) comparing "
+            "any pair of Rattle (`.rt`), Rootbit (`.root`), and Rust (`.rs`) kernels to prove "
+            "`EQUIVALENT_NO_SORRY` or `DIVERGENCE_PROVED` with a concrete witness (`0 sorryAx`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "left": {
+                    "type": "string",
+                    "description": "Local path to the left `.rt`, `.root`, or `.rs` source file.",
+                },
+                "right": {
+                    "type": "string",
+                    "description": "Local path to the right `.rt`, `.root`, or `.rs` source file.",
+                },
+                "fn_name": {
+                    "type": "string",
+                    "description": "Optional function/kernel name to target in both source files.",
+                },
+                "verify_lean": {
+                    "type": "boolean",
+                    "description": "Run live Lean 4 verification (`-DwarningAsError=true`, `0 sorryAx`) (default: true).",
+                    "default": True,
+                },
+            },
+            "required": ["left", "right"],
             "additionalProperties": False,
         },
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
@@ -800,7 +838,7 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
         "description": (
             "Search or list LEAN CAT's 12 historic Solana exploit & Sealevel attack-class "
             "playbooks (Wormhole, Cashio, Crema, Nirvana, Mango, Token-2022, PDA collisions, etc.) "
-            "plus Rootbit v2.5 exploit patterns (RB-001..RB-008) when queried."
+            "plus Rootbit v2.5 (RB-001..RB-008) and Rattle (RAT-001..RAT-008) exploit patterns when queried."
         ),
         "inputSchema": {
             "type": "object",
@@ -818,7 +856,7 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
     {
         "name": "leancat_doctor",
         "description": (
-            "Inspect LEAN CAT version, Python version, Lean 4 toolchain, Aeneas/Charon and Rootbit "
+            "Inspect LEAN CAT version, Python version, Lean 4 toolchain, Aeneas/Charon, Rootbit, and Rattle "
             "availability, and strictly masked BYOK configuration (never exposes raw API keys)."
         ),
         "inputSchema": {
@@ -964,7 +1002,7 @@ class MCPServer:
 
         self._playbooks_by_id: Dict[str, Dict[str, Any]] = {
             str(pb["id"]): _sanitize_playbook(pb)
-            for pb in (*EXPLOIT_PLAYBOOKS, *ROOTBIT_EXPLOIT_PATTERNS)
+            for pb in (*EXPLOIT_PLAYBOOKS, *ROOTBIT_EXPLOIT_PATTERNS, *RATTLE_EXPLOIT_PATTERNS)
         }
         self._tool_handlers = {
             "leancat_audit": self._tool_audit,
@@ -972,6 +1010,7 @@ class MCPServer:
             "leancat_poc": self._tool_poc,
             "leancat_contracts": self._tool_contracts,
             "leancat_verify": self._tool_verify,
+            "leancat_equiv": self._tool_equiv,
             "leancat_aeneas": self._tool_aeneas,
             "leancat_exploits": self._tool_exploits,
             "leancat_doctor": self._tool_doctor,
@@ -1439,6 +1478,8 @@ class MCPServer:
             }
             if isinstance(report.get("rootbit"), dict):
                 audit_payload["rootbit"] = report["rootbit"]
+            if isinstance(report.get("rattle"), dict):
+                audit_payload["rattle"] = report["rattle"]
             return audit_payload
         finally:
             ws.cleanup()
@@ -1534,14 +1575,17 @@ class MCPServer:
             report, _ir = run_security_audit(ws, allow_model_input=False)
             raw_findings = list(report.get("findings") or [])
             skipped_rootbit = 0
+            skipped_rattle = 0
             eligible_findings: List[Dict[str, Any]] = []
             for finding in raw_findings:
-                if (
-                    isinstance(finding, dict)
-                    and str(finding.get("rule_id") or "").strip().upper().startswith("RB-")
-                ):
-                    skipped_rootbit += 1
-                    continue
+                if isinstance(finding, dict):
+                    rid_upper = str(finding.get("rule_id") or "").strip().upper()
+                    if rid_upper.startswith("RB-"):
+                        skipped_rootbit += 1
+                        continue
+                    if rid_upper.startswith("RAT-"):
+                        skipped_rattle += 1
+                        continue
                 eligible_findings.append(finding)
             poc_report = dict(report)
             poc_report["findings"] = eligible_findings
@@ -1556,10 +1600,15 @@ class MCPServer:
             result = dict(suite)
             if ws.source_kind == "local_files" and not is_github_url(target):
                 result["target"] = Path(target).name
-            if not returned_pocs and skipped_rootbit > 0:
+            if not returned_pocs and (skipped_rootbit > 0 or skipped_rattle > 0):
+                skipped_parts: List[str] = []
+                if skipped_rootbit > 0:
+                    skipped_parts.append(f"{skipped_rootbit} Rootbit RB-*")
+                if skipped_rattle > 0:
+                    skipped_parts.append(f"{skipped_rattle} Rattle RAT-*")
                 result["note"] = (
-                    f"Rust exploit PoC harnesses are not generated for Rootbit (.root) findings "
-                    f"(skipped {skipped_rootbit} RB-* finding(s); use leancat_verify for Lean 4 formal verification)."
+                    "Rust exploit PoC harnesses are not generated for non-Rust DSL findings "
+                    f"(skipped {' and '.join(skipped_parts)} finding(s); use leancat_verify for Lean 4 formal verification)."
                 )
             result["pocs"] = returned_pocs
             result["poc_count"] = len(returned_pocs)
@@ -1652,6 +1701,28 @@ class MCPServer:
             return payload
         finally:
             ws.cleanup()
+
+    def _tool_equiv(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        _reject_unknown_args(args, ("left", "right", "fn_name", "verify_lean"))
+        left_target = self._resolve_target_path(
+            args.get("left"),
+            allow_remote=False,
+            reject_symlinks=True,
+        )
+        right_target = self._resolve_target_path(
+            args.get("right"),
+            allow_remote=False,
+            reject_symlinks=True,
+        )
+        fn_name = _validate_optional_str(args.get("fn_name"), "fn_name")
+        verify_lean = _validate_bool(args.get("verify_lean"), "verify_lean", True)
+        return run_equivalence_check(
+            left_target,
+            right_target,
+            fn_name=fn_name,
+            verify_lean=verify_lean,
+            allowed_root=self.root,
+        )
 
     def _tool_aeneas(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _reject_unknown_args(
@@ -1837,6 +1908,18 @@ class MCPServer:
                 "z3_available": False,
                 "error": scrub_secrets(str(exc)),
             }
+        try:
+            rattle_info: Dict[str, Any] = check_rattle_toolchain()
+        except Exception as exc:
+            rattle_info = {
+                "rattlec_installed": False,
+                "rattlec_path": None,
+                "rattler_installed": False,
+                "rattler_path": None,
+                "antt_installed": False,
+                "antt_path": None,
+                "error": scrub_secrets(str(exc)),
+            }
         return {
             "format": "leancat.doctor.v1",
             "version": __version__,
@@ -1845,6 +1928,7 @@ class MCPServer:
             "workspace_root": str(self.root) if self.root is not None else None,
             "allow_remote": self.allow_remote,
             "rootbit": rootbit_info,
+            "rattle": rattle_info,
             **report,
         }
 
@@ -1962,6 +2046,29 @@ def render_hermes_skill() -> str:
         "- Never claim formal correctness from static audits alone; always cite the exact\n"
         "  `.verdict.axioms` verdict and `implementation_link`.\n"
         "- Keep `--root <workspace>` enabled in `~/.hermes/config.yaml` to jail file access.\n"
+    )
+
+
+def render_rattle_skill() -> str:
+    """Return the Solana Rattle closed-loop verification SKILL.md (integrations/rattle/SKILL.md)."""
+    skill_path = ROOT / "integrations" / "rattle" / "SKILL.md"
+    if skill_path.is_file() and not skill_path.is_symlink():
+        text = skill_path.read_text(encoding="utf-8")
+        return text if text.endswith("\n") else text + "\n"
+    return (
+        "---\n"
+        "name: leancat-rattle\n"
+        "description: >-\n"
+        "  Closed-loop workflow for authoring, auditing (RAT-001..RAT-008), verifying in\n"
+        "  Lean 4 (0 sorryAx), and cross-language equivalence checking Solana Rattle (.rt)\n"
+        "  programs via LEAN CAT MCP.\n"
+        "---\n\n"
+        "# LEAN CAT × Solana Rattle Closed-Loop Verification Skill\n\n"
+        "1. Author `.rt` program with explicit `requires`/`ensures`/`#[total]` and account guards.\n"
+        "2. Run `leancat_audit(path=...)` (`RAT-001`–`RAT-008`).\n"
+        "3. Run `leancat_verify(path=...)` for live Lean 4 proofs (`0 sorryAx`).\n"
+        "4. Run `leancat_equiv(left=..., right=...)` against `.root`/`.rs` reference kernels.\n"
+        "5. Compile with `rattlec`/`lean-rattle` and pin SHA-256-matched `.verdict`/`.axioms`.\n"
     )
 
 

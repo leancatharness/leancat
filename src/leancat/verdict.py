@@ -218,6 +218,20 @@ def render_verdict_axioms(
             "Signer signature checks, PDA derivation, and sBPF runtime semantics outside the pure-Rust core "
             "are assumed external to the Lean 4 kernel."
         )
+    elif implementation_link == "rattle_direct_lean_translation":
+        _add_boundary(
+            f"Implementation linkage: {implementation_link} "
+            "(Lean 4 kernel checks theorems synthesized directly from Rattle (.rt) source functions "
+            "and native requires/ensures contracts; Rattle-to-Lean correspondence is external to the Lean 4 kernel)."
+        )
+        _add_boundary(
+            "Unverified MIR-to-sBPF lowering: Rattle compiler MIR-to-sBPF bytecode lowering and "
+            "Solana sBPF VM execution semantics are assumed external to the Lean 4 kernel."
+        )
+        _add_boundary(
+            "External Solana syscalls (extern sol::*): FFI declarations, sol_* syscalls, CPI dispatch, "
+            "and runtime account deserialization are assumed external to the Lean 4 kernel."
+        )
     elif implementation_link == "refinement_drift_detected":
         _add_boundary(
             f"Implementation linkage: {implementation_link} "
@@ -291,6 +305,25 @@ def render_verdict_axioms(
         if custom_axiom_files:
             _add_boundary("Custom axiom declaration locations: " + ", ".join(custom_axiom_files))
 
+        rattle_summary = audit.get("rattle")
+        if isinstance(rattle_summary, dict):
+            rf_raw = rattle_summary.get("files", rattle_summary.get("rattle_file_count", 0))
+            rf_cnt = len(rf_raw) if isinstance(rf_raw, (list, tuple, set, dict)) else int(rf_raw or 0)
+            if rf_cnt > 0:
+                rat_ext_raw = rattle_summary.get("externs", rattle_summary.get("extern_count", 0))
+                rat_ext = len(rat_ext_raw) if isinstance(rat_ext_raw, (list, tuple, set, dict)) else int(rat_ext_raw or 0)
+                rat_unsafe_raw = rattle_summary.get("unsafe_blocks", rattle_summary.get("unsafe_count", 0))
+                rat_unsafe = len(rat_unsafe_raw) if isinstance(rat_unsafe_raw, (list, tuple, set, dict)) else int(rat_unsafe_raw or 0)
+                _add_boundary(
+                    "Rattle (.rt) MIR-to-sBPF lowering: compiler lowering from Rattle MIR to Solana sBPF bytecode "
+                    "is unverified and assumed external to the Lean 4 kernel."
+                )
+                if rat_ext or rat_unsafe:
+                    _add_boundary(
+                        f"Audited Rattle (.rt) sources cross external/unsafe trust boundaries: "
+                        f"extern sol::* declarations={rat_ext}, unsafe_blocks={rat_unsafe}."
+                    )
+
     if prop:
         cands = prop.get("candidates")
         if isinstance(cands, list):
@@ -320,6 +353,12 @@ def render_verdict_axioms(
             not_claimed_items = [
                 "charon_aeneas_mir_to_lean_translator_soundness",
                 "solana_sbpf_and_anchor_wrapper_verification",
+                "on_chain_deployment_certification",
+            ]
+        elif implementation_link == "rattle_direct_lean_translation":
+            not_claimed_items = [
+                "rattle_mir_to_sbpf_compiler_lowering",
+                "solana_extern_syscall_and_bpf_runtime_verification",
                 "on_chain_deployment_certification",
             ]
         else:

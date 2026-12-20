@@ -13,6 +13,7 @@ from leancat.analyze.detectors import (
 )
 from leancat.analyze.rust_parser import AccountField, AccountsStruct, FunctionItem, ProgramIR
 from leancat.common import fingerprint
+from leancat.rattle_verify import build_rattle_fv_candidates
 from leancat.rootbit_verify import build_rootbit_fv_candidates
 
 BALANCE_NAMES = ("balance", "amount", "shares", "assets", "deposited", "staked", "supply", "reserve")
@@ -868,6 +869,19 @@ def build_fv_proposal(
                 f"{rb_spec.get('rule_id', '')}:{rbc.get('title', '')}"
             )
             add_candidate(rb_key, dict(rbc))
+
+    # 5. Rattle (.rt) Solana proposals (contracts & RAT-001..RAT-008 exploit counterexamples)
+    rattle_ir = getattr(ir, "rattle_ir", None)
+    if rattle_ir is not None and getattr(rattle_ir, "files", None):
+        rat_candidates = build_rattle_fv_candidates(rattle_ir, findings)
+        for ratc in rat_candidates:
+            rat_spec = ratc.get("model_spec") if isinstance(ratc.get("model_spec"), dict) else {}
+            rat_key = (
+                f"rattle:{ratc.get('template') or rat_spec.get('kind', 'rat')}:"
+                f"{ratc.get('source_file', '')}:{ratc.get('target_name', '')}:"
+                f"{rat_spec.get('rule_id', '')}:{ratc.get('title', '')}"
+            )
+            add_candidate(rat_key, dict(ratc))
 
     proposal: Dict[str, Any] = {
         "format": "leancat.fv-plan.v1",

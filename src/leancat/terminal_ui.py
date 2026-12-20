@@ -127,7 +127,7 @@ class View:
         self.para(detail, indent=2)
         self.write(self.paint(rule, "blue"))
 
-    def launch(self, subtitle="Solana Rust / Rootbit · Lean 4"):
+    def launch(self, subtitle="Solana Rust / Rootbit / Rattle · Lean 4"):
         self.write()
         words = BRAND_NAME.split()
         ink_width = max(len(row) for word in words for row in wordmark(word))
@@ -199,7 +199,7 @@ class View:
         self.write()
         self.para("LEAN CAT / COMMANDS", "blue", 2)
         for text in (
-            "/open <path|url>  Audit a local Solana Rust, Rootbit (.root), or Lean 4 repo/file, or GitHub URL",
+            "/open <path|url>  Audit a local Solana Rust, Rootbit (.root), Rattle (.rt), or Lean 4 repo/file, or GitHub URL",
             "/clear            Reset to a blank session",
             "/connect          Choose or switch BYOK LLM provider (Anthropic, OpenAI, Google, Venice, ...)",
             "/config           Show masked BYOK configuration & cross-model routes",

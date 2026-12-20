@@ -17,6 +17,10 @@ from leancat.analyze.rust_parser import (
     parse_cargo_toml,
 )
 from leancat.ingest import AuditWorkspace
+from leancat.knowledge.rattle_exploits import (
+    RATTLE_EXPLOIT_PATTERNS,
+    search_rattle_exploits,
+)
 from leancat.knowledge.rootbit_exploits import (
     ROOTBIT_EXPLOIT_PATTERNS,
     search_rootbit_exploits,
@@ -433,19 +437,97 @@ def _score_rootbit_exploits(workspace: AuditWorkspace) -> List[Dict[str, Any]]:
     return scored
 
 
+_RATTLE_PATTERN_TRIGGERS: Dict[str, Tuple[Tuple[str, Pattern[str], int], ...]] = {
+    "EXP-RAT-001": (
+        (r"\b(?:requires|ensures)\s*[\{\[]", re.compile(r"\b(?:requires|ensures)\s*[\{\[]"), 4),
+        (r"#\[\s*total\s*\]", re.compile(r"#\[\s*total\s*\]"), 3),
+    ),
+    "EXP-RAT-002": (
+        (r"\bextern\b", re.compile(r"\bextern\b"), 4),
+        (r"\buse\s+sol::|#\[\s*entrypoint\s*\]|\bsol_\w+\s*\(", re.compile(r"\buse\s+sol::|#\[\s*entrypoint\s*\]|\bsol_\w+\s*\("), 4),
+    ),
+    "EXP-RAT-003": (
+        (r"\[\s*0\s*;\s*\d+\s*\]", re.compile(r"\[\s*0\s*;\s*\d+\s*\]"), 5),
+        (r"\bstate\s*:\s*\[\s*u64\s*;", re.compile(r"\bstate\s*:\s*\[\s*u64\s*;"), 3),
+    ),
+    "EXP-RAT-004": (
+        (r"\([^)]*/[^)]*\)\s*\*", re.compile(r"\([^)]*/[^)]*\)\s*\*"), 5),
+        (r"[-*/]", re.compile(r"(?<![/-])-(?![->])|\*|(?<![/])/(?![/*])"), 3),
+    ),
+    "EXP-RAT-005": (
+        (r"\b(?:admit|sorry|postulate)\b", re.compile(r"\b(?:admit|sorry|postulate)\b"), 5),
+        (r"--allow-(?:holes|axioms)|:with-axioms", re.compile(r"--allow-(?:holes|axioms)|:with-axioms"), 5),
+    ),
+    "EXP-RAT-006": (
+        (r"\bunsafe\b", re.compile(r"\bunsafe\b"), 5),
+        (r"\b(?:loop|while)\b|\[\s*(?:u64|u8)\s*;\s*(?:[5-9]\d{2}|\d{4,})\s*\]", re.compile(r"\b(?:loop|while)\b|\[\s*(?:u64|u8)\s*;\s*(?:[5-9]\d{2}|\d{4,})\s*\]"), 4),
+    ),
+    "EXP-RAT-007": (
+        (r"\b(?:oracle|price|feed|twap|slippage|min_out|swap|token_?2022)\b", re.compile(r"\b(?:oracle|price|feed|twap|slippage|min_out|swap|token_?2022)\b", re.IGNORECASE), 4),
+    ),
+    "EXP-RAT-008": (
+        (r"#\[\s*total\s*\]", re.compile(r"#\[\s*total\s*\]"), 3),
+        (r"\brequires\s*\{", re.compile(r"\brequires\s*\{"), 3),
+    ),
+}
+
+
+def _strip_rattle_comments(source: str) -> str:
+    """Strip `// ...` and `/* ... */` comments from Rattle source for deterministic signal matching."""
+    no_block = re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL)
+    return "\n".join(line.split("//", 1)[0] for line in no_block.splitlines())
+
+
+def _score_rattle_exploits(workspace: AuditWorkspace) -> List[Dict[str, Any]]:
+    rattle_files = getattr(workspace, "rattle_files", None) or {}
+    if not rattle_files:
+        return []
+    rattle_manifests = getattr(workspace, "rattle_manifests", None) or {}
+    stripped_blob = "\n".join(
+        _strip_rattle_comments(src) for _, src in sorted(rattle_files.items())
+    )
+    manifest_blob = "\n".join(src for _, src in sorted(rattle_manifests.items()))
+    combined_blob = stripped_blob + "\n" + manifest_blob
+
+    scored: List[Dict[str, Any]] = []
+    for pat in RATTLE_EXPLOIT_PATTERNS:
+        pid = str(pat["id"])
+        total_score = 0
+        matched_signals: List[str] = []
+        hay = combined_blob if pid == "EXP-RAT-005" else stripped_blob
+        for raw_pat, compiled_pat, weight in _RATTLE_PATTERN_TRIGGERS.get(pid, ()):
+            if compiled_pat.search(hay):
+                total_score += weight
+                matched_signals.append(f"rattle:{raw_pat}")
+        if total_score >= _MIN_RETRIEVAL_SCORE:
+            enriched = _clone_playbook(pat)
+            enriched["match_score"] = int(total_score)
+            enriched["matched_signals"] = matched_signals
+            scored.append(enriched)
+
+    if not scored and RATTLE_EXPLOIT_PATTERNS:
+        fallback = _clone_playbook(RATTLE_EXPLOIT_PATTERNS[0])
+        fallback["match_score"] = _MIN_RETRIEVAL_SCORE
+        fallback["matched_signals"] = ["rattle:workspace_baseline"]
+        scored.append(fallback)
+    return scored
+
+
 def retrieve_relevant_exploits(
     ir: ProgramIR,
     workspace: Optional[AuditWorkspace] = None,
     *,
     max_items: int = 6,
 ) -> List[Dict[str, Any]]:
-    """Score and return the top historic Solana and Rootbit exploit playbooks matching a workspace.
+    """Score and return the top historic Solana, Rootbit, and Rattle exploit playbooks matching a workspace.
 
-    Returns `[]` when neither Rust (`ir.files`) nor Rootbit (`workspace.rootbit_files`)
-    sources are present (e.g. pure Lean 4 workspaces) or when `max_items <= 0`.
+    Returns `[]` when neither Rust (`ir.files`), Rootbit (`workspace.rootbit_files`), nor
+    Rattle (`workspace.rattle_files`) sources are present (e.g. pure Lean 4 workspaces)
+    or when `max_items <= 0`.
     """
     has_rootbit = bool(workspace is not None and getattr(workspace, "rootbit_files", None))
-    if (not ir.files and not has_rootbit) or max_items <= 0:
+    has_rattle = bool(workspace is not None and getattr(workspace, "rattle_files", None))
+    if (not ir.files and not has_rootbit and not has_rattle) or max_items <= 0:
         return []
 
     scored: List[Dict[str, Any]] = []
@@ -477,6 +559,8 @@ def retrieve_relevant_exploits(
 
     if has_rootbit and workspace is not None:
         scored.extend(_score_rootbit_exploits(workspace))
+    if has_rattle and workspace is not None:
+        scored.extend(_score_rattle_exploits(workspace))
 
     scored.sort(key=lambda item: (-item["match_score"], item["id"]))
     return scored[:max_items]
@@ -513,6 +597,11 @@ def search_exploits(query: Optional[str] = None) -> List[Dict[str, Any]]:
         if rb_id not in seen_ids:
             matches.append(rb)
             seen_ids.add(rb_id)
+    for rat in search_rattle_exploits(query):
+        rat_id = str(rat.get("id", ""))
+        if rat_id not in seen_ids:
+            matches.append(rat)
+            seen_ids.add(rat_id)
     return matches
 
 

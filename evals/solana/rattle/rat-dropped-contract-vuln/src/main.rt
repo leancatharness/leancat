@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+#[total]
+pub fn apply_treasury_fee(amount: u64, fee_bps: u64) -> u64
+requires {
+    amount >= 100 ∧ amount <= 1000000 ∧ fee_bps <= 500
+}
+ensures [positive_net] {
+    result > 0 ∧ result <= amount
+}
+{
+    if amount == 0 || amount > 1000000 || fee_bps > 10000 {
+        return 0;
+    }
+    if fee_bps >= 500 {
+        return 0;
+    }
+    let fee = (amount * fee_bps) / 10000;
+    if amount >= fee {
+        amount - fee
+    } else {
+        0
+    }
+}

@@ -77,6 +77,7 @@ EXPECTED_TOOL_NAMES = (
     "leancat_poc",
     "leancat_contracts",
     "leancat_verify",
+    "leancat_equiv",
     "leancat_aeneas",
     "leancat_exploits",
     "leancat_doctor",
@@ -295,7 +296,7 @@ class TestMCPLiveSubprocessLifecycle(unittest.TestCase):
         # 3: tools/list
         tools = responses[2]["result"]["tools"]
         tool_names = tuple(t["name"] for t in tools)
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 9)
         self.assertEqual(tool_names, EXPECTED_TOOL_NAMES)
         for tool in tools:
             self.assertTrue(tool["description"].strip())
@@ -1508,7 +1509,7 @@ class TestMCPAdversarialSecurityAndRobustness(unittest.TestCase):
             "leancat_verify",
             "leancat_aeneas",
         }
-        non_path_tools = {"leancat_exploits", "leancat_doctor"}
+        non_path_tools = {"leancat_equiv", "leancat_exploits", "leancat_doctor"}
 
         # Default (allow_remote=False): all tools have openWorldHint=False
         local_server = MCPServer(root=ROOT, allow_remote=False)

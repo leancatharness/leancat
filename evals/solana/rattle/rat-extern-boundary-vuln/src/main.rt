@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+use sol::{AccountInfo, Pubkey, ProgramResult};
+
+extern "sol" {
+    fn sol_invoke_signed(ix_ptr: u64, accounts_ptr: u64, seeds_ptr: u64) -> u64;
+    fn sol_write_u64(account: &mut AccountInfo, offset: u64, value: u64) -> u64;
+}
+
+#[entrypoint]
+pub fn withdraw_vault(
+    program_id: &Pubkey,
+    authority: &AccountInfo,
+    vault: &mut AccountInfo,
+    amount: u64,
+) -> ProgramResult {
+    if amount == 0 || amount > 1000000 {
+        return Err(1);
+    }
+    let current = vault.balance;
+    if current < amount {
+        return Err(2);
+    }
+    let next_balance = current - amount;
+    let _ = sol_write_u64(vault, 8, next_balance);
+    let _ = sol_invoke_signed(amount, vault.key_ptr, 0);
+    Ok(())
+}

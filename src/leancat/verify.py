@@ -13,6 +13,7 @@ from leancat.analyze.lean_parser import mask_lean_code
 from leancat.common import ROOT, digest
 from leancat.harness import _matches_only_filter
 from leancat.propose import LEAN4_RESERVED_IDENTS, verify_fv_approval
+from leancat.rattle_verify import RATTLE_TEMPLATES, synthesize_rattle_lean_model
 from leancat.rootbit_verify import ROOTBIT_TEMPLATES, synthesize_rootbit_lean_model
 from leancat.verdict import classify_verdict, render_verdict_axioms, write_verdict_axioms
 
@@ -1350,6 +1351,12 @@ def synthesize_lean_module(candidates: Sequence[Dict[str, Any]]) -> Tuple[str, L
                 (str(t["theorem"]), str(t["status"]), str(t["summary"]))
                 for t in thm_specs
             ]
+        elif template in RATTLE_TEMPLATES or kind in RATTLE_TEMPLATES:
+            code, thm_specs, _meta = synthesize_rattle_lean_model(cand, index=idx)
+            thms = [
+                (str(t["theorem"]), str(t["status"]), str(t["summary"]))
+                for t in thm_specs
+            ]
         else:
             emitter = emitters.get(kind)
             if emitter is None:
@@ -1439,6 +1446,17 @@ def verify_proposal(
         )
     )
 
+    all_rattle_candidates = bool(chosen) and all(
+        (
+            c.get("template") in RATTLE_TEMPLATES
+            or (
+                isinstance(c.get("model_spec"), dict)
+                and c["model_spec"].get("kind") in RATTLE_TEMPLATES
+            )
+        )
+        for c in chosen
+    )
+
     if not use_llm_repair:
         lean_source, manifest = synthesize_lean_module(chosen)
         if only_prefixes:
@@ -1488,20 +1506,29 @@ def verify_proposal(
                     "axioms": used_axioms,
                 })
 
-            resolved_impl_link = explicit_impl_link or "abstract_model_synthesized_from_ir"
-            not_claimed = (
-                [
+            resolved_impl_link = explicit_impl_link or (
+                "rattle_direct_lean_translation"
+                if all_rattle_candidates
+                else "abstract_model_synthesized_from_ir"
+            )
+            if resolved_impl_link == "aeneas_extracted_rust_implementation":
+                not_claimed = [
                     "charon_aeneas_mir_to_lean_translator_soundness",
                     "solana_sbpf_and_anchor_wrapper_verification",
                     "on_chain_deployment_certification",
                 ]
-                if resolved_impl_link == "aeneas_extracted_rust_implementation"
-                else [
+            elif resolved_impl_link == "rattle_direct_lean_translation":
+                not_claimed = [
+                    "rattle_mir_to_sbpf_compiler_lowering",
+                    "solana_extern_syscall_and_bpf_runtime_verification",
+                    "on_chain_deployment_certification",
+                ]
+            else:
+                not_claimed = [
                     "compiler_verified_rust_to_lean_equivalence",
                     "solana_bpf_runtime_verification",
                     "on_chain_deployment_certification",
                 ]
-            )
             out_result: Dict[str, Any] = {
                 "format": "leancat.verify-result.v1",
                 "scope": "abstract_model_verified_in_lean4",
@@ -1708,22 +1735,31 @@ def verify_proposal(
     default_repair_link = (
         "abstract_model_with_llm_proof_repair"
         if repair_runs
-        else "abstract_model_synthesized_from_ir"
+        else (
+            "rattle_direct_lean_translation"
+            if all_rattle_candidates
+            else "abstract_model_synthesized_from_ir"
+        )
     )
     resolved_repair_link = explicit_impl_link or default_repair_link
-    repair_not_claimed = (
-        [
+    if resolved_repair_link == "aeneas_extracted_rust_implementation":
+        repair_not_claimed = [
             "charon_aeneas_mir_to_lean_translator_soundness",
             "solana_sbpf_and_anchor_wrapper_verification",
             "on_chain_deployment_certification",
         ]
-        if resolved_repair_link == "aeneas_extracted_rust_implementation"
-        else [
+    elif resolved_repair_link == "rattle_direct_lean_translation":
+        repair_not_claimed = [
+            "rattle_mir_to_sbpf_compiler_lowering",
+            "solana_extern_syscall_and_bpf_runtime_verification",
+            "on_chain_deployment_certification",
+        ]
+    else:
+        repair_not_claimed = [
             "compiler_verified_rust_to_lean_equivalence",
             "solana_bpf_runtime_verification",
             "on_chain_deployment_certification",
         ]
-    )
     out_repair_result: Dict[str, Any] = {
         "format": "leancat.verify-result.v1",
         "scope": "abstract_model_verified_in_lean4",

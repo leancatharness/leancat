@@ -1,0 +1,12 @@
+{
+  "verdict": ":with-axioms",
+  "source": "src/main.rt",
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "source_hashes": {
+    "src/main.rt": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "holes": 1,
+  "allow_holes": true,
+  "allow_axioms": true,
+  "axioms": ["fee_bounded_axiom"]
+}

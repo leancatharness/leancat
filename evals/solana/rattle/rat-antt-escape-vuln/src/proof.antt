@@ -1,0 +1,3 @@
+;; Proof script with unsound escape directives
+(postulate fee_bounded_axiom)
+(theorem settle_fee_ok (admit))

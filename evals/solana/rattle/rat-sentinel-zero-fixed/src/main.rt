@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+#[total]
+pub fn run(args: [u64; 5], state: [u64; 2]) -> [u64; 2]
+requires {
+    state[0] == 42 ∧ state[1] <= 10000 ∧ args[2] <= 10000
+}
+ensures [tag_preserved] {
+    result[0] == state[0]
+}
+{
+    let op = args[1];
+    let x = args[2];
+    let v = state[1];
+    if state[0] != 42 || args[0] != 1 || op >= 2 || v > 10000 {
+        return state;
+    }
+    if x == 0 || x > 10000 {
+        return state;
+    }
+    if op == 0 {
+        return [42, v + x];
+    }
+    if v < x {
+        return state;
+    }
+    [42, v - x]
+}

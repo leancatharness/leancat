@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+
+#[total]
+pub fn release_escrow(amount: u64, fee_bps: u64) -> u64
+requires {
+    amount >= 1 ∧ amount <= 1000000 ∧ fee_bps <= 500
+}
+ensures [bounded_release] {
+    result <= amount
+}
+{
+    if amount == 0 || amount > 1000000 || fee_bps > 500 {
+        return 0;
+    }
+    let fee = (amount * fee_bps) / 10000;
+    if amount >= fee {
+        amount - fee
+    } else {
+        0
+    }
+}

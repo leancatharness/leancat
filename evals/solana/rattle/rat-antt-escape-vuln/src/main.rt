@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+
+#[total]
+pub fn settle_fee(amount: u64, fee_bps: u64) -> u64
+requires {
+    amount >= 1 ∧ amount <= 1000000 ∧ fee_bps <= 1000
+}
+ensures [fee_bounded] {
+    result <= amount
+}
+{
+    postulate(fee_bounded_axiom);
+    if amount == 0 || amount > 1000000 || fee_bps > 1000 {
+        return 0;
+    }
+    let fee = (amount * fee_bps) / 10000;
+    admit();
+    if amount >= fee {
+        amount - fee
+    } else {
+        0
+    }
+}

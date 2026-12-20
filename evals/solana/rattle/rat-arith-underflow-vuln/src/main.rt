@@ -1,0 +1,5 @@
+pub fn compute_haircut_and_share(x: u64, y: u64, z: u64) -> u64 {
+    let discounted = x * (10000 - y) / 10000;
+    let share = (discounted / y) * z;
+    share
+}
