@@ -382,7 +382,7 @@ class AeneasImplAndBenchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_benchmark_suite(ROOT, suites=["nonexistent_suite"])
 
-        # Full deterministic run across all 4 suites
+        # Full deterministic run across all 5 suites
         bench = run_benchmark_suite(ROOT)
         self.assertEqual(bench["format"], BENCH_FORMAT)
         self.assertEqual(bench["mode"], "deterministic")
@@ -393,9 +393,9 @@ class AeneasImplAndBenchTests(unittest.TestCase):
         self.assertNotIn(str(ROOT), serialized)
 
         summary = bench["summary"]
-        self.assertEqual(summary["total_cases"], 60)
-        self.assertEqual(summary["tp"], 29)
-        self.assertEqual(summary["tn"], 31)
+        self.assertEqual(summary["total_cases"], 72)
+        self.assertEqual(summary["tp"], 35)
+        self.assertEqual(summary["tn"], 37)
         self.assertEqual(summary["fp"], 0)
         self.assertEqual(summary["fn"], 0)
         self.assertEqual(summary["recall"], 1.0)

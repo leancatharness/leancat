@@ -1,0 +1,14 @@
+program treasury_debit
+input amount:u64
+account user signer
+account vault mut owned kind:u64 authority:pubkey balance:u64
+ensures signed(user) == 1
+ensures vault.authority == user.key
+ensures vault.balance == old(vault.balance) - amount
+require amount > 0
+require vault.kind == 1
+require vault.authority == user.key
+require vault.balance >= amount
+prove safe(vault.balance - amount) == 1
+vault.balance = vault.balance - amount
+accept

@@ -13,6 +13,7 @@ from leancat.analyze.lean_parser import mask_lean_code
 from leancat.common import ROOT, digest
 from leancat.harness import _matches_only_filter
 from leancat.propose import LEAN4_RESERVED_IDENTS, verify_fv_approval
+from leancat.rootbit_verify import ROOTBIT_TEMPLATES, synthesize_rootbit_lean_model
 from leancat.verdict import classify_verdict, render_verdict_axioms, write_verdict_axioms
 
 _VALID_LEAN_FN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1339,11 +1340,19 @@ def synthesize_lean_module(candidates: Sequence[Dict[str, Any]]) -> Tuple[str, L
 
     for idx, cand in enumerate(candidates, 1):
         spec = cand.get("model_spec", {})
-        kind = spec.get("kind")
-        emitter = emitters.get(kind)
-        if emitter is None:
-            continue
-        code, thms = emitter(idx, spec)
+        kind = spec.get("kind") if isinstance(spec, dict) else None
+        template = cand.get("template") or kind
+        if template in ROOTBIT_TEMPLATES or kind in ROOTBIT_TEMPLATES:
+            code, thm_specs, _meta = synthesize_rootbit_lean_model(cand, index=idx)
+            thms = [
+                (str(t["theorem"]), str(t["status"]), str(t["summary"]))
+                for t in thm_specs
+            ]
+        else:
+            emitter = emitters.get(kind)
+            if emitter is None:
+                continue
+            code, thms = emitter(idx, spec)
         safe_id = " ".join(str(cand.get("id", "")).split())
         safe_title = " ".join(str(cand.get("title", "")).split())
         blocks.append(f"-- Candidate {safe_id}: {safe_title}")

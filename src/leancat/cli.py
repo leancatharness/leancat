@@ -14,6 +14,7 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from leancat.analyze.rootbit_parser import check_rootbit_toolchain
 from leancat.analyze.rust_parser import parse_program_ir
 from leancat.audit import run_security_audit
 from leancat.bench import BENCH_SUITES, run_benchmark_suite, write_benchmark_report
@@ -204,6 +205,22 @@ def _render_config(view: View, cfg_view: Dict[str, Any]) -> None:
             view.para(f"{env_name} = {masked_val}", "amber", 4)
 
 
+def _attach_rootbit_doctor(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach optional read-only Rootbit toolchain diagnostics to a doctor report."""
+    enriched = dict(report)
+    if "rootbit" not in enriched:
+        try:
+            enriched["rootbit"] = check_rootbit_toolchain()
+        except Exception as exc:
+            enriched["rootbit"] = {
+                "rootbit_installed": False,
+                "rootbit_path": None,
+                "z3_available": False,
+                "error": scrub_secrets(str(exc)),
+            }
+    return enriched
+
+
 def _render_doctor(view: View, report: Dict[str, Any]) -> None:
     view.write()
     view.para("LEAN CAT / DOCTOR", "blue", 2)
@@ -254,6 +271,17 @@ def _render_doctor(view: View, report: Dict[str, Any]) -> None:
                 view.para(f"{label:<10} OK · {ver}", "green", 4)
             else:
                 view.para(f"{label:<10} not installed (optional)", "gray", 4)
+
+    rb_tc = report.get("rootbit")
+    if isinstance(rb_tc, dict):
+        if rb_tc.get("rootbit_installed"):
+            view.para(f"Rootbit    OK · {rb_tc.get('rootbit_path') or 'installed'}", "green", 4)
+        else:
+            view.para("Rootbit    not installed (optional; native parser + Lean 4 active)", "gray", 4)
+        if rb_tc.get("z3_available"):
+            view.para("Z3 (py)    OK · available for Rootbit", "green", 4)
+        else:
+            view.para("Z3 (py)    not installed (optional)", "gray", 4)
 
     view.write()
     view.para("CONNECTED PROVIDERS", "blue", 2)
@@ -583,7 +611,7 @@ def _parse_console_bench_flags(arg: str) -> Dict[str, Any]:
             opts["out"] = Path(tokens[idx]).expanduser()
         elif tok.startswith("-"):
             raise ValueError(
-                f"unrecognized /bench option {tok!r}; try /bench [--suite baseline|postmortems|contracts|multifile] [--verify-lean] [--json]"
+                f"unrecognized /bench option {tok!r}; try /bench [--suite {'|'.join(BENCH_SUITES)}] [--verify-lean] [--json]"
             )
         else:
             opts["suites"].append(tok)
@@ -735,7 +763,7 @@ def _handle_console_doctor(view: View, arg: str) -> None:
             as_json = True
         else:
             raise ValueError(f"unrecognized /doctor option {tok!r}; try /doctor or /doctor --json")
-    report = doctor_report()
+    report = _attach_rootbit_doctor(doctor_report())
     if as_json:
         view.write(json.dumps(report, indent=2))
     else:
@@ -1120,8 +1148,10 @@ def console(
 
     def _has_poc_eligible_findings(report: Dict[str, Any]) -> bool:
         for f in report.get("findings") or []:
-            if isinstance(f, dict) and not str(f.get("rule_id") or "").upper().startswith("LEAN-"):
-                return True
+            if isinstance(f, dict):
+                rid = str(f.get("rule_id") or "").upper()
+                if not rid.startswith("LEAN-") and not rid.startswith("RB-"):
+                    return True
         return False
 
     def show_next_steps(stage: str) -> None:
@@ -1349,7 +1379,7 @@ def console(
                     continue
                 if verb == "open":
                     if not arg:
-                        view.note("Usage: /open <local-path | file1.rs file2.rs | https://github.com/org/repo>", "amber")
+                        view.note("Usage: /open <local-path | file.rs | file.root | https://github.com/org/repo>", "amber")
                         continue
                     view.note(f"Ingesting and auditing {arg}…")
                     open_solana_target(arg)
@@ -1899,7 +1929,7 @@ def _run_config_command(args: argparse.Namespace) -> int:
 
 
 def _run_doctor_command(args: argparse.Namespace) -> int:
-    report = doctor_report()
+    report = _attach_rootbit_doctor(doctor_report())
     if args.json:
         write_json(report, None)
     else:

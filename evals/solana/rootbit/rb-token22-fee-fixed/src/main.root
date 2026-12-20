@@ -1,0 +1,21 @@
+program token22_deposit
+input amount:u64
+account authority signer
+account mint mint2022
+account source mut token2022
+account destination mut token2022
+callee spl "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+invariant source.balance + destination.balance == old(source.balance) + old(destination.balance)
+ensures signed(authority) == 1
+ensures destination.balance == old(destination.balance) + amount
+require amount > 0
+require source.authority == authority.key
+require source.mint == mint.key
+require destination.mint == mint.key
+require has_extension(mint, TransferFeeConfig) == 0
+require has_extension(mint, TransferHook) == 0
+require has_extension(mint, PermanentDelegate) == 0
+require source.balance >= amount
+require destination.balance <= 18446744073709551615 - amount
+transfer_checked(spl, source, mint, destination, authority, amount, 6)
+accept

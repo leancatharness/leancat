@@ -13,6 +13,7 @@ from leancat.analyze.detectors import (
 )
 from leancat.analyze.rust_parser import AccountField, AccountsStruct, FunctionItem, ProgramIR
 from leancat.common import fingerprint
+from leancat.rootbit_verify import build_rootbit_fv_candidates
 
 BALANCE_NAMES = ("balance", "amount", "shares", "assets", "deposited", "staked", "supply", "reserve")
 AUTHORITY_NAMES = (
@@ -854,6 +855,19 @@ def build_fv_proposal(
                     },
                 },
             )
+
+    # 4. Rootbit (.root) Solana DSL proposals (contracts & RB-001..RB-007 exploit counterexamples)
+    rootbit_ir = getattr(ir, "rootbit_ir", None)
+    if rootbit_ir is not None and getattr(rootbit_ir, "files", None):
+        rb_candidates = build_rootbit_fv_candidates(rootbit_ir, findings)
+        for rbc in rb_candidates:
+            rb_spec = rbc.get("model_spec") if isinstance(rbc.get("model_spec"), dict) else {}
+            rb_key = (
+                f"rootbit:{rbc.get('template') or rb_spec.get('kind', 'rb')}:"
+                f"{rbc.get('source_file', '')}:{rbc.get('target_name', '')}:"
+                f"{rb_spec.get('rule_id', '')}:{rbc.get('title', '')}"
+            )
+            add_candidate(rb_key, dict(rbc))
 
     proposal: Dict[str, Any] = {
         "format": "leancat.fv-plan.v1",

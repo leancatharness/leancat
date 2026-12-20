@@ -80,6 +80,10 @@ EXPLOIT_POSTMORTEM_RULES = frozenset({
     "SOL-037", "SOL-038", "SOL-039", "SOL-040", "SOL-041",
 })
 CROSS_FILE_RULES = frozenset({"SOL-042", "SOL-043", "SOL-044", "SOL-045"})
+ROOTBIT_RULES = frozenset({
+    "RB-001", "RB-002", "RB-003", "RB-004",
+    "RB-005", "RB-006", "RB-007", "RB-008",
+})
 
 
 def _format_loss_usd(val: Any) -> str:
@@ -102,6 +106,8 @@ def _format_loss_usd(val: Any) -> str:
 
 def _sarif_rule_tags(rule_id: str) -> List[str]:
     upper = rule_id.upper()
+    if upper.startswith("RB-"):
+        return ["solana", "rootbit", "formal-verification", "security"]
     if upper.startswith("CONTRACT-"):
         return ["solana", "rust", "contract", "formal-verification", "security"]
     if upper.startswith("LEAN-"):
@@ -119,6 +125,12 @@ def _sarif_rule_tags(rule_id: str) -> List[str]:
 
 def _sarif_rule_help(rule_id: str, category: str) -> str:
     upper = rule_id.upper()
+    if upper.startswith("RB-"):
+        return (
+            f"LEAN CAT Rootbit Solana DSL security rule {rule_id} ({category}). "
+            "Enforce explicit owned, signer, checked enum, PDA/mint, close beneficiary, "
+            "Token-2022 extension, oracle freshness, and Rootbit.lock integrity guards."
+        )
     if upper.startswith("CONTRACT-"):
         return (
             f"LEAN CAT inline @leancat contract alignment rule {rule_id} ({category}). "
@@ -265,7 +277,7 @@ def render_markdown_report(
     langs = target.get("languages") or ["rust"]
     stack_label = " + ".join(str(lang).upper() for lang in langs)
     framework_label = resolve_framework_label(audit_report)
-    if framework_label and framework_label not in ("Rust", "Lean 4"):
+    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit"):
         stack_label += f" ({framework_label.upper()})"
     if lean_sum.get("uses_lean_svm"):
         stack_label += " (LEAN-SVM SOLANA)"
@@ -324,6 +336,36 @@ def render_markdown_report(
             f"| {lean_sum.get('lean_file_count', 0)} | {lean_sum.get('theorem_count', 0)} | {lean_sum.get('sorry_count', 0)} | {lean_sum.get('custom_axiom_count', 0)} | {lean_sum.get('partial_def_count', 0)} | {_md_code(tc, table_cell=True)}{svm_tag} |",
             "",
         ])
+
+    rb_sum = audit_report.get("rootbit")
+    if isinstance(rb_sum, dict) and int(rb_sum.get("files", rb_sum.get("rootbit_file_count", 0)) or 0) > 0:
+        rb_files = int(rb_sum.get("files", rb_sum.get("rootbit_file_count", 0)) or 0)
+        rb_progs_list = rb_sum.get("programs") if isinstance(rb_sum.get("programs"), list) else []
+        rb_prog_cnt = int(rb_sum.get("program_count", len(rb_progs_list)) or 0)
+        rb_accts = int(rb_sum.get("accounts", rb_sum.get("account_count", 0)) or 0)
+        rb_contracts = int(rb_sum.get("contracts", rb_sum.get("contract_count", 0)) or 0)
+        rb_invokes = int(rb_sum.get("invokes", rb_sum.get("invoke_count", 0)) or 0)
+        rb_closes = int(rb_sum.get("closes", rb_sum.get("close_count", 0)) or 0)
+        lines.extend([
+            "### Rootbit Solana DSL Metrics",
+            "",
+            "| Files | Programs | Accounts | Formal Contracts | Invokes | Closes |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"| {rb_files} | {rb_prog_cnt} | {rb_accts} | **{rb_contracts}** | {rb_invokes} | {rb_closes} |",
+            "",
+        ])
+        if rb_progs_list:
+            prog_labels = [
+                _md_code(
+                    f"{p.get('name', '')} ({p.get('file', '')})"
+                    if isinstance(p, dict) and p.get("file")
+                    else str(p.get("name", p) if isinstance(p, dict) else p)
+                )
+                for p in rb_progs_list[:12]
+            ]
+            if prog_labels:
+                lines.append("- **Rootbit Programs:** " + ", ".join(prog_labels))
+                lines.append("")
 
     aeneas_readiness = audit_report.get("aeneas_readiness")
     if isinstance(aeneas_readiness, dict) and int(aeneas_readiness.get("total_functions", 0) or 0) > 0:
@@ -634,7 +676,7 @@ def render_markdown_report(
     lines.append(f"## {sec_num}. Security Audit Findings & Recommendations")
     lines.append("")
     if not findings:
-        lines.append("No deterministic vulnerabilities were flagged by the active Solana/Anchor rule set.")
+        lines.append("No deterministic vulnerabilities were flagged by the active Solana/Anchor, Rootbit, and Lean 4 rule set.")
         lines.append("")
     else:
         for f in findings:
@@ -821,7 +863,7 @@ def render_terminal_audit(view: View, audit_report: Dict[str, Any]) -> None:
     langs = target.get("languages") or ["rust"]
     stack_label = " + ".join(l.upper() for l in langs)
     framework_label = resolve_framework_label(audit_report)
-    if framework_label and framework_label not in ("Rust", "Lean 4"):
+    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit"):
         stack_label += f" ({framework_label.upper()})"
     if lean_sum.get("uses_lean_svm"):
         stack_label += " (LEAN-SVM SOLANA)"
@@ -866,6 +908,22 @@ def render_terminal_audit(view: View, audit_report: Dict[str, Any]) -> None:
             f"Lean 4: {lean_sum['lean_file_count']} files · {lean_sum['theorem_count']} theorems · "
             f"{lean_sum['sorry_count']} sorry · {lean_sum['custom_axiom_count']} custom axioms · "
             f"{lean_sum['partial_def_count']} partial defs · toolchain {tc}",
+            "blue",
+            2,
+        )
+    rb_sum = audit_report.get("rootbit")
+    if isinstance(rb_sum, dict) and int(rb_sum.get("files", rb_sum.get("rootbit_file_count", 0)) or 0) > 0:
+        rb_files = int(rb_sum.get("files", rb_sum.get("rootbit_file_count", 0)) or 0)
+        rb_progs_list = rb_sum.get("programs") if isinstance(rb_sum.get("programs"), list) else []
+        rb_prog_cnt = int(rb_sum.get("program_count", len(rb_progs_list)) or 0)
+        rb_accts = int(rb_sum.get("accounts", rb_sum.get("account_count", 0)) or 0)
+        rb_contracts = int(rb_sum.get("contracts", rb_sum.get("contract_count", 0)) or 0)
+        rb_invokes = int(rb_sum.get("invokes", rb_sum.get("invoke_count", 0)) or 0)
+        rb_closes = int(rb_sum.get("closes", rb_sum.get("close_count", 0)) or 0)
+        view.para(
+            f"Rootbit DSL: {rb_files} file(s) · {rb_prog_cnt} program(s) · "
+            f"{rb_accts} account(s) · {rb_contracts} contract(s) · "
+            f"{rb_invokes} invoke(s) · {rb_closes} close(s)",
             "blue",
             2,
         )

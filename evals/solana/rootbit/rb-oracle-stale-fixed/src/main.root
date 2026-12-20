@@ -1,0 +1,59 @@
+program oracle_liquidate
+input amount:u64 limit:u64
+account user signer
+account pool mut owned kind:u64 inbound:pubkey outbound:pubkey oracle:pubkey provider:pubkey principal:u64 debt:u64 paused:u64
+account pay mut token
+account receive mut token
+account inbound mut token
+account outbound mut token
+account feed disc:u64 writer:pubkey level:u8 id:pubkey price:u64 confidence:u64 e0:u8 e1:u8 e2:u8 e3:u8 updated:u64
+account time clockvar
+callee spl "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+pda pool = ["market", inbound.key, outbound.key]
+invariant pay.balance + inbound.balance == old(pay.balance) + old(inbound.balance)
+invariant outbound.balance + receive.balance == old(outbound.balance) + old(receive.balance)
+ensures signed(user) == 1
+ensures derived(pool) == 1
+ensures calls() == 2
+ensures pool.debt == 0
+ensures receive.balance >= old(receive.balance) + limit
+require pool.paused == 0
+require amount > 0
+require pool.kind == 2
+require pool.inbound == inbound.key
+require pool.outbound == outbound.key
+require inbound.authority == pool.key
+require outbound.authority == pool.key
+require pay.authority == user.key
+require receive.authority == user.key
+require pay.mint == inbound.mint
+require receive.mint == outbound.mint
+require pay.mint != receive.mint
+require pool.oracle == feed.id
+require pool.provider == feed.owner
+require feed.disc == 14840625886530892066
+require feed.level == 1
+require feed.e0 == 250
+require feed.e1 == 255
+require feed.e2 == 255
+require feed.e3 == 255
+require feed.price > 0
+require feed.price <= 9223372036854775807
+require feed.updated > 0
+require feed.updated <= time.unix_timestamp
+require time.unix_timestamp - feed.updated <= 20
+require feed.confidence * 100 <= feed.price
+let high = feed.price + feed.confidence
+require pool.debt * 4000000 > pool.principal * high * 3
+require amount == pool.debt
+let payout = (amount * 1050000) / high
+require payout > 0
+require payout >= limit
+require payout <= pool.principal
+pool.debt = 0
+pool.principal = pool.principal - payout
+require inbound.balance + amount >= amount
+require receive.balance + payout >= payout
+invoke(spl, [write(pay), write(inbound), sign(user)], [u8(3), u64(amount)])
+invoke(spl, [write(outbound), write(receive), sign(pool)], [u8(3), u64(payout)])
+accept

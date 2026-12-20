@@ -1772,16 +1772,16 @@ pub struct Noop<'info> {
         self.assertEqual(anchor_meta["framework"], "anchor")
 
     # ------------------------------------------------------------------
-    # 12. Full 60/60 Benchmark Gate (100% Precision, 100% Recall, 0% FPR)
+    # 12. Full 72/72 Benchmark Gate (100% Precision, 100% Recall, 0% FPR)
     # ------------------------------------------------------------------
     def test_benchmark_suite_60_of_60_perfect_precision_recall_zero_fpr(self) -> None:
         result = run_benchmark_suite(ROOT, verify_lean=False)
         summary = result["summary"]
-        self.assertEqual(summary["total_cases"], 60)
-        self.assertEqual(summary["tp"], 29)
+        self.assertEqual(summary["total_cases"], 72)
+        self.assertEqual(summary["tp"], 35)
         self.assertEqual(summary["fn"], 0)
         self.assertEqual(summary["fp"], 0)
-        self.assertEqual(summary["tn"], 31)
+        self.assertEqual(summary["tn"], 37)
         self.assertEqual(summary["precision"], 1.0)
         self.assertEqual(summary["recall"], 1.0)
         self.assertEqual(summary["f1"], 1.0)

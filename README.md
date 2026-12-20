@@ -5,14 +5,14 @@
 <h1 align="center">LEAN CAT</h1>
 
 <p align="center">
-  <strong>Model-agnostic BYOK cybersecurity audit &amp; Lean 4 formal verification harness for Solana Rust and Lean 4.</strong>
+  <strong>Model-agnostic BYOK cybersecurity audit &amp; Lean 4 formal verification harness for Solana Rust, Rootbit (<code>.root</code>), and Lean 4.</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Solana-Anchor%20%7C%20Native%20%7C%20Pinocchio-FF8C00?style=flat-square" alt="Solana Frameworks" />
+  <img src="https://img.shields.io/badge/Solana-Anchor%20%7C%20Native%20%7C%20Pinocchio%20%7C%20Rootbit-FF8C00?style=flat-square" alt="Solana Frameworks" />
   <img src="https://img.shields.io/badge/Formal%20Verification-Lean%204%20%2B%20Aeneas-111111?style=flat-square" alt="Lean 4 + Aeneas" />
-  <img src="https://img.shields.io/badge/Detectors-55%20Deterministic-FF8C00?style=flat-square" alt="55 Detectors" />
-  <img src="https://img.shields.io/badge/Benchmarks-60%2F60%20%C2%B7%200%25%20FPR-2EA043?style=flat-square" alt="60/60 Benchmarks 0% FPR" />
+  <img src="https://img.shields.io/badge/Detectors-63%20Deterministic-FF8C00?style=flat-square" alt="63 Detectors" />
+  <img src="https://img.shields.io/badge/Benchmarks-72%2F72%20%C2%B7%200%25%20FPR-2EA043?style=flat-square" alt="72/72 Benchmarks 0% FPR" />
   <img src="https://img.shields.io/badge/Python-3.9%2B%20Stdlib--Only-111111?style=flat-square" alt="Python 3.9+ Stdlib-Only" />
   <img src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" alt="MIT License" />
 </p>
@@ -31,15 +31,15 @@
 
 ---
 
-Give **LEAN CAT** local Rust/Lean files, a multi-file Anchor/Pinocchio workspace, or a GitHub repository URL. It runs a deterministic + cross-model BYOK cybersecurity audit, generates runnable local-sandbox exploit PoCs, proposes high-ROI Lean 4 invariants, and verifies proofs with strict `#print axioms` hygiene and `.verdict.axioms` trust receipts — **Python 3.9+ stdlib-only with zero mandatory third-party dependencies.**
+Give **LEAN CAT** local Rust, Rootbit (`.root`), or Lean 4 files, a multi-file Anchor/Pinocchio/Rootbit workspace, or a GitHub repository URL. It runs a deterministic + cross-model BYOK cybersecurity audit, generates runnable local-sandbox exploit PoCs, proposes high-ROI Lean 4 invariants, and verifies proofs with strict `#print axioms` hygiene and `.verdict.axioms` trust receipts — **Python 3.9+ stdlib-only with zero mandatory third-party dependencies.**
 
 ```mermaid
 flowchart LR
-    A["Solana Rust / Lean 4 Repo"] --> B["Cross-File Graph + 55 Detectors + Exploit Brain"]
+    A["Solana Rust / Rootbit (.root) / Lean 4"] --> B["Cross-File Graph + 63 Detectors + Exploit Brain"]
     B --> C["BYOK Specialists + Adversarial Skeptic"]
     B --> D["Runnable PoCs (LiteSVM / Anchor / ProgramTest)"]
     C --> E["Audit Dossier (HTML / MD / SARIF / CI)"]
-    B --> F["@leancat Contracts + Lean 4 / Aeneas Prover"]
+    B --> F["@leancat & Rootbit Contracts + Lean 4 / Aeneas Prover"]
     F --> G[".verdict.axioms Receipt (0 sorryAx)"]
 ```
 
@@ -47,14 +47,15 @@ flowchart LR
 
 | Pillar | What It Does | Command |
 | :--- | :--- | :--- |
-| **Cybersecurity Audit** | 45 Solana + 3 Contract + 7 Lean 4 deterministic detectors across Anchor, native `solana-program`, and Pinocchio; Attack-Surface Privilege Matrix; Readiness Verdict; HTML5, Markdown, SARIF 2.1.0 & JSON dossiers. | `leancat audit` |
+| **Cybersecurity Audit** | 45 Solana + 8 Rootbit + 3 Contract + 7 Lean 4 deterministic detectors across Anchor, native `solana-program`, Pinocchio, and Rootbit (`.root`); Attack-Surface Privilege Matrix; Readiness Verdict; HTML5, Markdown, SARIF 2.1.0 & JSON dossiers. | `leancat audit` |
+| **Rootbit (`.root`) Solana DSL** | Native Rootbit v2.5 parser (`owned`, `signer`, `pda`, `checked enum`, `type ... lo..hi`, `token2022`, `clockvar`, `close`, `Rootbit.lock` SHA-256), `RB-001`–`RB-008` detectors, and Lean 4 kernel-checked contract proofs & exploit counterexamples (`0 sorryAx`). | `leancat audit` · `leancat verify` |
 | **Cross-File Workspace Graph** | Resolves multi-file `mod` / `use` call edges, shared `#[account]` writers/readers, and PDA seed namespaces; propagates verified helper auth guards to eliminate false positives; runs `SOL-042`–`SOL-045`. | `leancat graph` |
 | **Offline Exploit PoCs** | Synthesizes local-sandbox **LiteSVM**, **Anchor**, or **solana-program-test** Rust exploit harnesses with step-by-step attacker setup, concrete `assert!`, safety banner, and symlink-safe export. | `leancat poc` |
 | **Solana Exploit Brain** | 12 historic post-mortem playbooks (`Wormhole`, `Cashio`, `Crema`, `Nirvana`, `Mango`, `Jet`, Token-2022, zero-copy, CU DoS) + 10 post-mortem detectors (`SOL-032`–`SOL-041`) dynamically injected into BYOK prompts. | `leancat exploits` |
 | **BYOK Multi-Model Harness** | OpenClaw-style first-run provider picker for **Anthropic Claude**, **OpenAI**, **Google Gemini**, **Venice AI**, **Nous / Hermes**, **OpenRouter**, **Ollama**, **Abliterated / Local** (`vLLM` / `LM Studio` / `llama.cpp`), or **Codex CLI** with cross-model **Adversarial Skeptic** pruning & read-only `--agentic` investigation. | `leancat connect` |
 | **Inline Rust Contracts & Lean 4** | Zero-overhead `/// @leancat` (`requires` / `ensures` / `invariant` / `total`) doc contracts; `lean -DwarningAsError=true` with `0 sorryAx`; `.verdict.axioms` trust receipts; `--only` per-goal LLM proof repair with frozen-spec locks. | `leancat contracts` · `leancat verify` |
 | **Aeneas Implementation Proofs** | Classifies Aeneas readiness, exports compilable pure-Rust functional cores, drives `charon` + `aeneas`, detects refinement drift, and proves contracts directly on extracted Lean 4 definitions. | `leancat aeneas --verify-impl` |
-| **CI Gate & Benchmarks** | Drop-in GitHub Composite Action (`action.yml`), SARIF upload, PR comments, `.verdict.axioms` CI gating, and a 60-case reproducible Solana benchmark harness with optional live Lean 4 proof rates. | `leancat ci` · `leancat bench` |
+| **CI Gate & Benchmarks** | Drop-in GitHub Composite Action (`action.yml`), SARIF upload, PR comments, `.verdict.axioms` CI gating, and a 72-case reproducible Solana + Rootbit benchmark harness with optional live Lean 4 proof rates. | `leancat ci` · `leancat bench` |
 | **MCP Server Mode** | Zero-dependency read-only Model Context Protocol (MCP) stdio server exposing 8 audit, call-graph, PoC, contract, Lean 4, Aeneas, exploit, and doctor tools, 12 exploit resources, and 2 workflow prompts for coding agents. | `leancat mcp` |
 
 ---
@@ -346,9 +347,25 @@ Run LEAN CAT as a zero-dependency, read-only **Model Context Protocol (MCP)** JS
 }
 ```
 
+## Rootbit (`.root`) Solana DSL + Lean 4 Verification
+
+LEAN CAT has first-class support for **Rootbit (`.root`)** Solana programs — requiring zero external Rootbit CLI or Z3 binaries for static analysis and Lean 4 verification (`leancat doctor` also reports optional `rootbit` / `z3` availability):
+
+- **Rootbit v2.5 Static Audit (`RB-001`–`RB-008`)**: Parses `program`, `struct`, `enum` / `checked enum`, `type ... lo..hi`, `error`, `pda`, `callee`, `clockvar`, `token2022` / `mint2022`, `invariant` / `ensures` / `prove`, `invoke` / `transfer_checked`, `close`, and `Rootbit.json` / `Rootbit.lock` manifests to detect missing `owned`/signer checks, unchecked enum cosplay, unconstrained `close()` beneficiary drains, missing PDA/vault/mint bindings, unguarded Token-2022 extensions, stale/negative oracle feeds, division-to-zero truncation, and `Rootbit.lock` SHA-256 drift.
+- **Lean 4 Kernel-Checked Proofs & Counterexamples (`0 sorryAx`)**: Automatically synthesizes Lean 4 models for both clean Rootbit contracts (`rootbit_contract_proof` -> `VERIFIED_NO_SORRY`) and confirmed `RB-*` findings (`rootbit_vuln_counterexample` -> formal `∃` exploit witness) under `lean -DwarningAsError=true` with `#print axioms` verification.
+
+```sh
+# Audit a Rootbit (.root) workspace or single file
+./leancat audit evals/solana/rootbit/rb-close-drain-vuln --out-dir .leancat/rb-close
+./leancat audit evals/solana/rootbit/rb-pda-vault-fixed/src/main.root
+
+# Run the 12-case Rootbit benchmark with live Lean 4 kernel verification
+./leancat bench --suite rootbit --verify-lean
+```
+
 ## Solana Security Benchmark Suite (`leancat bench`)
 
-Run the reproducible paired vulnerable/safe Solana benchmark harness across all 4 suites (`baseline`, `postmortems`, `contracts`, `multifile`) and optionally verify live Lean 4 proofs (`--verify-lean`):
+Run the reproducible paired vulnerable/safe Solana + Rootbit benchmark harness across all 5 suites (`baseline`, `postmortems`, `contracts`, `multifile`, `rootbit`) and optionally verify live Lean 4 proofs (`--verify-lean`):
 
 | Suite | Cases | TP | FN | FP | TN | Precision | Recall | F1 | FPR |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -356,15 +373,17 @@ Run the reproducible paired vulnerable/safe Solana benchmark harness across all 
 | `postmortems` | 20 | 10 | 0 | 0 | 10 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
 | `contracts` | 2 | 1 | 0 | 0 | 1 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
 | `multifile` | 9 | 4 | 0 | 0 | 5 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
-| **Total (Deterministic)** | **60** | **29** | **0** | **0** | **31** | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
+| `rootbit` | 12 | 6 | 0 | 0 | 6 | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
+| **Total (Deterministic)** | **72** | **35** | **0** | **0** | **37** | **100.0%** | **100.0%** | **100.0%** | **0.0%** |
 
-With `--verify-lean`, LEAN CAT additionally checks **46/46** synthesizable benchmark cases in Lean 4 (**33** `VERIFIED_NO_SORRY`, **13** `COUNTEREXAMPLE_PROVED`, **164** theorems, **0** failed, **0 `sorryAx`**).
+With `--verify-lean`, LEAN CAT additionally machine-checks synthesizable Rust and Rootbit benchmark cases live in Lean 4 (`VERIFIED_NO_SORRY` / `COUNTEREXAMPLE_PROVED`, **0** failed, **0 `sorryAx`**).
 
 ```sh
-# Run all 4 benchmark suites in the terminal (~0.4s deterministic)
+# Run all 5 benchmark suites in the terminal (~0.5s deterministic)
 ./leancat bench
 
 # Run a single suite, include live Lean 4 checks, or export a Markdown/JSON leaderboard
+./leancat bench --suite rootbit --verify-lean
 ./leancat bench --suite multifile --out .leancat/bench-multifile.md
 ./leancat bench --suite contracts --verify-lean --json
 ./leancat bench --json
@@ -383,7 +402,7 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 | :--- | :--- |
 | `/connect` · `/config` · `/doctor` | Configure masked BYOK providers/roles (`default`, `skeptic`, `prover`) and inspect Lean 4 / git / Aeneas status |
 | `/mcp [claude\|cursor\|codex\|antigravity\|hermes]` | Print copy-pasteable MCP server setup config (auto-passing `--root` when a local workspace is open) |
-| `/open <path\|github-url>` | Ingest and audit any local Solana/Lean repo, `.rs`/`.lean` files, or GitHub URL |
+| `/open <path\|github-url>` | Ingest and audit any local Solana/Rootbit/Lean repo, `.rs`/`.root`/`.lean` files, or GitHub URL |
 | `/audit --llm` · `/audit --agentic` | Run multi-pass BYOK specialist audit + cross-model Adversarial Skeptic (+ read-only tool loop) |
 | `/findings` · `/finding LC-001` | Browse findings, root causes, attack scenarios, skeptic notes, and Rust patches |
 | `/surface` | Inspect the Solana Attack-Surface Privilege Matrix, state mutations, and Readiness Grade |
@@ -399,7 +418,7 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 | `/export report.html` | Save an HTML5, Markdown, SARIF 2.1.0, or JSON dossier |
 | `/case cedar\|marble\|quartz\|slate` | Built-in synthetic formal-methods demos (`/evidence 1`, `/help`, `/quit`) |
 
-## Deterministic Detector Catalog (55 Rules)
+## Deterministic Detector Catalog (63 Rules)
 
 <details>
 <summary><strong>Solana / Anchor / DeFi Detectors (<code>SOL-001</code>–<code>SOL-025</code>)</strong></summary>
@@ -476,6 +495,20 @@ Launch the command-first console with `./leancat`, or open a Solana/Lean project
 - `CONTRACT-001` Declared `@leancat requires` signer/authority relation missing strict Rust signer or authority binding (`verify_in_lean`)
 - `CONTRACT-002` Declared `@leancat ensures` numeric range or balance-subtraction guard missing in Rust handler (`verify_in_lean`)
 - `CONTRACT-003` Declared `@leancat total` handler is vacuous/deadlocked or contains an unbounded loop (`verify_in_lean`)
+
+</details>
+
+<details>
+<summary><strong>Rootbit (<code>.root</code>) Solana DSL Detectors (<code>RB-001</code>–<code>RB-008</code>)</strong></summary>
+
+- `RB-001` Mutable state account missing `owned` modifier or signer authority binding (`verify_in_lean`)
+- `RB-002` Unchecked plain `enum` or missing `kind`/`disc` discriminant check enabling account cosplay (`verify_in_lean`)
+- `RB-003` Unconstrained `close(state, recipient)` beneficiary lamport drain (`verify_in_lean`)
+- `RB-004` Missing PDA derivation, vault authority, or mint binding on token/CPI flows (`verify_in_lean`)
+- `RB-005` Unguarded Token-2022 (`token2022`/`mint2022`) transfer missing `has_extension(...)` fee/hook check (`verify_in_lean`)
+- `RB-006` Stale, negative, or unvalidated `clockvar` / oracle feed price acceptance (`verify_in_lean`)
+- `RB-007` Division-to-zero truncation, reserved error code (`< 16`), or missing formal contracts (`verify_in_lean`)
+- `RB-008` `Rootbit.lock` vendor package SHA-256 integrity mismatch
 
 </details>
 

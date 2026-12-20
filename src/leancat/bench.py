@@ -18,11 +18,11 @@ from leancat.verdict import ALLOWED_AXIOMS, FORBIDDEN_AXIOMS, classify_verdict
 from leancat.verify import verify_proposal
 
 BENCH_FORMAT = "leancat.bench.v1"
-BENCH_SUITES: Tuple[str, ...] = ("baseline", "postmortems", "contracts", "multifile")
+BENCH_SUITES: Tuple[str, ...] = ("baseline", "postmortems", "contracts", "multifile", "rootbit")
 
 _VULN_SUFFIXES: Tuple[str, ...] = ("-vuln", "-broken")
 _SAFE_SUFFIXES: Tuple[str, ...] = ("-fixed", "-safe", "-valid")
-_NESTED_SUITE_DIRS = frozenset({"postmortems", "contracts", "multifile"})
+_NESTED_SUITE_DIRS = frozenset({"postmortems", "contracts", "multifile", "rootbit"})
 _COUNTED_SEVERITIES = frozenset({"critical", "high", "medium"})
 
 __all__ = [
@@ -72,7 +72,7 @@ def discover_benchmark_cases(
     *,
     suites: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Discover Solana benchmark cases across baseline, postmortems, contracts, and multifile suites.
+    """Discover Solana benchmark cases across baseline, postmortems, contracts, multifile, and rootbit suites.
 
     Non-benchmark helper directories (such as `aeneas-core-math` or `aeneas-impl-verified`)
     that do not end in `-vuln`, `-broken`, `-fixed`, `-safe`, or `-valid` are ignored.

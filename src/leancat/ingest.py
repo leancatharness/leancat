@@ -1,4 +1,4 @@
-"""Safe ingestion of local files, folders, and GitHub repositories for Solana Rust audits."""
+"""Safe ingestion of local files, folders, and GitHub repositories for Solana Rust, Lean 4, and Rootbit audits."""
 from __future__ import annotations
 
 import fnmatch
@@ -70,7 +70,7 @@ class _CargoManifestMap(dict):
 
 @dataclass
 class AuditWorkspace:
-    """Immutable snapshot of ingested Solana Rust and/or Lean 4 sources, manifests, and specs."""
+    """Immutable snapshot of ingested Solana Rust, Lean 4, and/or Rootbit sources, manifests, and specs."""
 
     name: str
     root: Path
@@ -79,6 +79,8 @@ class AuditWorkspace:
     commit_sha: Optional[str] = None
     rust_files: Dict[str, str] = field(default_factory=dict)
     lean_files: Dict[str, str] = field(default_factory=dict)
+    rootbit_files: Dict[str, str] = field(default_factory=dict)
+    rootbit_manifests: Dict[str, str] = field(default_factory=dict)
     cargo_manifests: Dict[str, str] = field(default_factory=_CargoManifestMap)
     lake_manifests: Dict[str, str] = field(default_factory=dict)
     lean_toolchain: Optional[str] = None
@@ -96,6 +98,8 @@ class AuditWorkspace:
             langs.append("rust")
         if self.lean_files:
             langs.append("lean4")
+        if self.rootbit_files:
+            langs.append("rootbit")
         return langs
 
     @property
@@ -103,6 +107,8 @@ class AuditWorkspace:
         combined: Dict[str, str] = {}
         combined.update(self.rust_files)
         combined.update(self.lean_files)
+        combined.update(self.rootbit_files)
+        combined.update(self.rootbit_manifests)
         combined.update(self.cargo_manifests)
         combined.update(self.lake_manifests)
         combined.update(self.spec_files)
@@ -609,21 +615,31 @@ def discover_solana_workspace(
     if source_paths:
         for rel in source_paths:
             suffix = PurePosixPath(rel).suffix
-            if suffix not in {".rs", ".lean"}:
-                raise ValueError(f"expected a .rs or .lean source file, got {rel}")
+            if suffix not in {".rs", ".lean", ".root"}:
+                raise ValueError(f"expected a .rs, .lean, or .root source file, got {rel}")
             text = load_one(rel)
             if text is not None:
                 if suffix == ".rs":
                     ws.rust_files[rel] = text
-                else:
+                elif suffix == ".lean":
                     ws.lean_files[rel] = text
+                else:
+                    ws.rootbit_files[rel] = text
         for rel in spec_paths:
             if PurePosixPath(rel).suffix not in {".md", ".txt"}:
                 raise ValueError(f"expected a .md or .txt spec file, got {rel}")
             text = load_one(rel)
             if text is not None:
                 ws.spec_files[rel] = text
-        for manifest in ("Cargo.toml", "Anchor.toml", "lakefile.toml", "lakefile.lean", "lean-toolchain"):
+        for manifest in (
+            "Cargo.toml",
+            "Anchor.toml",
+            "lakefile.toml",
+            "lakefile.lean",
+            "lean-toolchain",
+            "Rootbit.json",
+            "Rootbit.lock",
+        ):
             if (resolved / manifest).is_file() and not (resolved / manifest).is_symlink():
                 text = load_one(manifest)
                 if text is not None:
@@ -633,12 +649,16 @@ def discover_solana_workspace(
                         ws.cargo_manifests[manifest] = text
                     elif manifest == "lean-toolchain":
                         ws.lean_toolchain = text.strip()
+                    elif manifest in {"Rootbit.json", "Rootbit.lock"}:
+                        ws.rootbit_manifests[manifest] = text
                     else:
                         ws.lake_manifests[manifest] = text
         _attach_ancestor_workspace_manifest()
         finalize_skips()
-        if not ws.rust_files and not ws.lean_files:
-            raise ValueError("no readable Rust (.rs) or Lean 4 (.lean) source files were loaded")
+        if not ws.rust_files and not ws.lean_files and not ws.rootbit_files:
+            raise ValueError(
+                "no readable Rust (.rs), Lean 4 (.lean), or Rootbit (.root) source files were loaded"
+            )
         return ws
 
     walk_skip_dirs = SKIP_DIRS if include_tests else (SKIP_DIRS | NON_PROGRAM_DIRS)
@@ -671,6 +691,14 @@ def discover_solana_workspace(
             text = load_one(rel)
             if text is not None:
                 ws.rust_files[rel] = text
+        elif fname in {"Rootbit.json", "Rootbit.lock"}:
+            text = load_one(rel)
+            if text is not None:
+                ws.rootbit_manifests[rel] = text
+        elif posix.suffix == ".root":
+            text = load_one(rel)
+            if text is not None:
+                ws.rootbit_files[rel] = text
         elif posix.suffix == ".lean":
             if not include_tests and _is_test_only_rust_path(rel):
                 record_skip(f"{rel} (test file skipped)")
@@ -721,8 +749,10 @@ def discover_solana_workspace(
                 ws.spec_files[rel] = text
 
     finalize_skips()
-    if not ws.rust_files and not ws.lean_files:
-        raise ValueError(f"no Rust (.rs) or Lean 4 (.lean) source files found in {ws.origin}")
+    if not ws.rust_files and not ws.lean_files and not ws.rootbit_files:
+        raise ValueError(
+            f"no Rust (.rs), Lean 4 (.lean), or Rootbit (.root) source files found in {ws.origin}"
+        )
     return ws
 
 
@@ -798,7 +828,7 @@ def ingest_target(
     sp_rels: List[str] = list(spec_paths)
     for path in resolved_files:
         rel = path.relative_to(common).as_posix()
-        if path.suffix in {".rs", ".lean"}:
+        if path.suffix in {".rs", ".lean", ".root"}:
             rs_rels.append(rel)
         elif path.suffix in {".md", ".txt"}:
             sp_rels.append(rel)

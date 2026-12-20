@@ -17,6 +17,10 @@ from leancat.analyze.rust_parser import (
     parse_cargo_toml,
 )
 from leancat.ingest import AuditWorkspace
+from leancat.knowledge.rootbit_exploits import (
+    ROOTBIT_EXPLOIT_PATTERNS,
+    search_rootbit_exploits,
+)
 from leancat.knowledge.solana_exploits import EXPLOIT_PLAYBOOKS
 
 _MIN_RETRIEVAL_SCORE = 3
@@ -347,57 +351,146 @@ def _collect_ir_signals(
     return signals
 
 
+_ROOTBIT_PATTERN_TRIGGERS: Dict[str, Tuple[Tuple[str, Pattern[str], int], ...]] = {
+    "EXP-RB-001": (
+        (r"\baccount\s+\w+.*\bmut\b", re.compile(r"\baccount\s+\w+[^\n]*\bmut\b"), 3),
+        (r"\b(?:owned|signer|authority)\b", re.compile(r"\b(?:owned|signer|authority)\b"), 2),
+    ),
+    "EXP-RB-002": (
+        (r"\b(?:checked\s+)?enum\b", re.compile(r"\b(?:checked\s+)?enum\b"), 4),
+        (r"\.(?:kind|disc)\b", re.compile(r"\.(?:kind|disc)\b"), 4),
+    ),
+    "EXP-RB-003": (
+        (r"\bclose\s*\(", re.compile(r"\bclose\s*\("), 5),
+    ),
+    "EXP-RB-004": (
+        (r"\bpda\b", re.compile(r"\bpda\b"), 4),
+        (r"\b(?:invoke|transfer_checked|mint_to_checked|burn_checked)\s*\(", re.compile(r"\b(?:invoke|transfer_checked|mint_to_checked|burn_checked)\s*\("), 3),
+    ),
+    "EXP-RB-005": (
+        (r"\b(?:token2022|mint2022|has_extension)\b", re.compile(r"\b(?:token2022|mint2022|has_extension)\b"), 5),
+    ),
+    "EXP-RB-006": (
+        (r"\b(?:clockvar|unix_timestamp)\b", re.compile(r"\b(?:clockvar|unix_timestamp)\b"), 5),
+        (r"\b(?:oracle|price|confidence|feed)\b", re.compile(r"\b(?:oracle|price|confidence|feed)\b"), 3),
+    ),
+    "EXP-RB-007": (
+        (r"\bmuldiv\s*\(|/", re.compile(r"\bmuldiv\s*\(|(?<![/])/(?![/])"), 3),
+        (r"\belse\s+\d+\b", re.compile(r"\belse\s+\d+\b"), 2),
+    ),
+    "EXP-RB-008": (
+        (r"^\s*use\s+", re.compile(r"(?m)^\s*use\s+[A-Za-z0-9_./-]+"), 4),
+    ),
+}
+
+
+def _strip_rootbit_comments(source: str) -> str:
+    """Strip `# ...` and `// ...` line comments from Rootbit source for deterministic signal matching."""
+    cleaned_lines: List[str] = []
+    for line in source.splitlines():
+        out = line.split("#", 1)[0]
+        out = out.split("//", 1)[0]
+        cleaned_lines.append(out)
+    return "\n".join(cleaned_lines)
+
+
+def _score_rootbit_exploits(workspace: AuditWorkspace) -> List[Dict[str, Any]]:
+    rootbit_files = getattr(workspace, "rootbit_files", None) or {}
+    if not rootbit_files:
+        return []
+    rootbit_manifests = getattr(workspace, "rootbit_manifests", None) or {}
+    stripped_blob = "\n".join(
+        _strip_rootbit_comments(src) for _, src in sorted(rootbit_files.items())
+    )
+    has_lockfile = any(
+        k == "Rootbit.lock" or k.endswith("/Rootbit.lock")
+        for k in rootbit_manifests
+    )
+
+    scored: List[Dict[str, Any]] = []
+    for pat in ROOTBIT_EXPLOIT_PATTERNS:
+        pid = str(pat["id"])
+        total_score = 0
+        matched_signals: List[str] = []
+        for raw_pat, compiled_pat, weight in _ROOTBIT_PATTERN_TRIGGERS.get(pid, ()):
+            if compiled_pat.search(stripped_blob):
+                total_score += weight
+                matched_signals.append(f"rootbit:{raw_pat}")
+        if pid == "EXP-RB-008" and has_lockfile:
+            total_score += 5
+            matched_signals.append("rootbit:manifest(Rootbit.lock)")
+        if total_score >= _MIN_RETRIEVAL_SCORE:
+            enriched = _clone_playbook(pat)
+            enriched["match_score"] = int(total_score)
+            enriched["matched_signals"] = matched_signals
+            scored.append(enriched)
+
+    if not scored and ROOTBIT_EXPLOIT_PATTERNS:
+        fallback = _clone_playbook(ROOTBIT_EXPLOIT_PATTERNS[0])
+        fallback["match_score"] = _MIN_RETRIEVAL_SCORE
+        fallback["matched_signals"] = ["rootbit:workspace_baseline"]
+        scored.append(fallback)
+    return scored
+
+
 def retrieve_relevant_exploits(
     ir: ProgramIR,
     workspace: Optional[AuditWorkspace] = None,
     *,
     max_items: int = 6,
 ) -> List[Dict[str, Any]]:
-    """Score and return the top historic Solana exploit playbooks matching a ProgramIR.
+    """Score and return the top historic Solana and Rootbit exploit playbooks matching a workspace.
 
-    Returns `[]` when `ir.files` is empty (e.g. pure Lean 4 workspaces) or `max_items <= 0`.
+    Returns `[]` when neither Rust (`ir.files`) nor Rootbit (`workspace.rootbit_files`)
+    sources are present (e.g. pure Lean 4 workspaces) or when `max_items <= 0`.
     """
-    if not ir.files or max_items <= 0:
+    has_rootbit = bool(workspace is not None and getattr(workspace, "rootbit_files", None))
+    if (not ir.files and not has_rootbit) or max_items <= 0:
         return []
 
-    masked_map = _masked_corpus(ir)
-    masked_blob = "\n".join(masked_map.values())
-    cargo_list = _cargo_summaries(ir, workspace)
-    ir_signals = _collect_ir_signals(ir, masked_blob, cargo_list)
-
     scored: List[Dict[str, Any]] = []
-    for playbook in EXPLOIT_PLAYBOOKS:
-        pid = playbook["id"]
-        total_score = 0
-        matched_signals: List[str] = []
+    if ir.files:
+        masked_map = _masked_corpus(ir)
+        masked_blob = "\n".join(masked_map.values())
+        cargo_list = _cargo_summaries(ir, workspace)
+        ir_signals = _collect_ir_signals(ir, masked_blob, cargo_list)
 
-        for raw_pat, compiled_pat, weight in _COMPILED_TRIGGERS.get(pid, ()):
-            if compiled_pat.search(masked_blob):
+        for playbook in EXPLOIT_PLAYBOOKS:
+            pid = playbook["id"]
+            total_score = 0
+            matched_signals: List[str] = []
+
+            for raw_pat, compiled_pat, weight in _COMPILED_TRIGGERS.get(pid, ()):
+                if compiled_pat.search(masked_blob):
+                    total_score += weight
+                    matched_signals.append(f"pattern:{raw_pat}")
+
+            for sig_label, weight in ir_signals.get(pid, ()):
                 total_score += weight
-                matched_signals.append(f"pattern:{raw_pat}")
+                matched_signals.append(sig_label)
 
-        for sig_label, weight in ir_signals.get(pid, ()):
-            total_score += weight
-            matched_signals.append(sig_label)
+            if total_score >= _MIN_RETRIEVAL_SCORE:
+                enriched = _clone_playbook(playbook)
+                enriched["match_score"] = int(total_score)
+                enriched["matched_signals"] = matched_signals
+                scored.append(enriched)
 
-        if total_score >= _MIN_RETRIEVAL_SCORE:
-            enriched = _clone_playbook(playbook)
-            enriched["match_score"] = int(total_score)
-            enriched["matched_signals"] = matched_signals
-            scored.append(enriched)
+    if has_rootbit and workspace is not None:
+        scored.extend(_score_rootbit_exploits(workspace))
 
     scored.sort(key=lambda item: (-item["match_score"], item["id"]))
     return scored[:max_items]
 
 
 def search_exploits(query: Optional[str] = None) -> List[Dict[str, Any]]:
-    """List all exploit playbooks or filter by case-insensitive substring query."""
+    """List all historic Solana exploit playbooks or filter across Solana + Rootbit playbooks by query."""
     if query is None or not str(query).strip():
         return [_clone_playbook(pb) for pb in EXPLOIT_PLAYBOOKS]
 
     needle = str(query).strip().lower()
     tokens = [tok for tok in needle.split() if tok]
     matches: List[Dict[str, Any]] = []
+    seen_ids = set()
     for pb in EXPLOIT_PLAYBOOKS:
         fields: List[str] = [
             str(pb.get("id", "")),
@@ -413,6 +506,13 @@ def search_exploits(query: Optional[str] = None) -> List[Dict[str, Any]]:
             len(tokens) > 1 and all(tok in combined for tok in tokens)
         ):
             matches.append(_clone_playbook(pb))
+            seen_ids.add(str(pb.get("id", "")))
+
+    for rb in search_rootbit_exploits(query):
+        rb_id = str(rb.get("id", ""))
+        if rb_id not in seen_ids:
+            matches.append(rb)
+            seen_ids.add(rb_id)
     return matches
 
 

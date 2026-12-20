@@ -1,0 +1,15 @@
+program token22_deposit
+input amount:u64
+account authority signer
+account mint mint2022
+account source mut token2022
+account destination mut token2022
+callee spl "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+ensures signed(authority) == 1
+require amount > 0
+require source.authority == authority.key
+require source.mint == mint.key
+require destination.mint == mint.key
+require source.balance >= amount
+transfer_checked(spl, source, mint, destination, authority, amount, 6)
+accept

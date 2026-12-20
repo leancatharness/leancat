@@ -13,6 +13,8 @@ from leancat.analyze.exploit_detectors import run_exploit_detectors
 from leancat.analyze.lean_detectors import run_lean_detectors
 from leancat.analyze.lean_parser import LeanIR, parse_lean_ir
 from leancat.analyze.native_solana import analyze_native_solana
+from leancat.analyze.rootbit_detectors import ROOTBIT_RULE_TAXONOMY, run_rootbit_detectors
+from leancat.analyze.rootbit_parser import RootbitIR, parse_rootbit_ir
 from leancat.analyze.rust_parser import ProgramIR, parse_program_ir
 from leancat.analyze.workspace_graph import (
     build_workspace_graph,
@@ -47,7 +49,10 @@ __all__ = [
 
 
 def _infer_deterministic_spec(
-    workspace: AuditWorkspace, ir: ProgramIR, lean_ir: Optional[LeanIR] = None
+    workspace: AuditWorkspace,
+    ir: ProgramIR,
+    lean_ir: Optional[LeanIR] = None,
+    rootbit_ir: Optional[RootbitIR] = None,
 ) -> Tuple[str, List[str]]:
     if workspace.spec_files:
         bullets: List[str] = []
@@ -80,6 +85,26 @@ def _infer_deterministic_spec(
         )
         for thm in lean_ir.theorems[:8]:
             inferred.append(f"Lean theorem `{thm.name}` ({thm.file}:{thm.line}).")
+    if rootbit_ir and rootbit_ir.files:
+        exec_progs = [p for p in rootbit_ir.programs if not p.is_library]
+        total_contracts = sum(len(p.contracts) for p in exec_progs)
+        inferred.append(
+            f"Rootbit Solana DSL codebase ({len(rootbit_ir.files)} file(s), "
+            f"{len(exec_progs)} program(s), {total_contracts} formal contract clause(s))."
+        )
+        for prog in exec_progs[:8]:
+            signers = [a.name for a in prog.accounts if a.is_signer]
+            muts = [a.name for a in prog.accounts if a.is_mut]
+            auth_part = f"signers {', '.join(signers)}" if signers else "no declared signer"
+            mut_part = f"mutating {', '.join(muts)}" if muts else "read-only"
+            inferred.append(
+                f"Rootbit program `{prog.name}` ({prog.file}:{prog.line}): "
+                f"{mut_part}, {auth_part}, {len(prog.contracts)} contract(s)."
+            )
+            for contract in prog.contracts[:4]:
+                inferred.append(
+                    f"Rootbit {contract.kind} ({contract.file}:{contract.line}): `{contract.expr}`."
+                )
     return "inferred_from_code", inferred
 
 
@@ -111,6 +136,14 @@ MULTI_ENTITY_RULES = frozenset({
     "CONTRACT-001",
     "CONTRACT-002",
     "CONTRACT-003",
+    "RB-001",
+    "RB-002",
+    "RB-003",
+    "RB-004",
+    "RB-005",
+    "RB-006",
+    "RB-007",
+    "RB-008",
 })
 
 NATIVE_RULE_TAXONOMY: Dict[str, Tuple[str, str]] = {
@@ -237,6 +270,10 @@ def _serialize_finding(finding: AuditFinding) -> Dict[str, Any]:
         cwe, taxonomy = CROSS_FILE_RULE_TAXONOMY[finding.rule_id]
         raw.setdefault("cwe", cwe)
         raw.setdefault("taxonomy", taxonomy)
+    elif finding.rule_id in ROOTBIT_RULE_TAXONOMY:
+        cwe, taxonomy = ROOTBIT_RULE_TAXONOMY[finding.rule_id]
+        raw.setdefault("cwe", cwe)
+        raw.setdefault("taxonomy", taxonomy)
     data = tag_finding_taxonomy(raw)
     skeptic_note = getattr(finding, "skeptic_note", "")
     if skeptic_note:
@@ -258,7 +295,7 @@ def run_security_audit(
     agentic: bool = False,
     agentic_max_steps: int = 4,
 ) -> Tuple[Dict[str, Any], ProgramIR]:
-    """Run deterministic Rust/Solana (static + deep + post-mortem) + Lean 4 audit and optional multi-pass LLM audit."""
+    """Run deterministic Rust/Solana (static + deep + post-mortem), Rootbit, and Lean 4 audit plus optional multi-pass LLM audit."""
     ir = parse_program_ir(workspace.rust_files, workspace.cargo_manifests)
     lean_ir = parse_lean_ir(
         workspace.lean_files,
@@ -266,6 +303,11 @@ def run_security_audit(
         toolchain=workspace.lean_toolchain,
     )
     ir.lean_ir = lean_ir
+
+    rootbit_ir: Optional[RootbitIR] = None
+    if workspace.rootbit_files or workspace.rootbit_manifests:
+        rootbit_ir = parse_rootbit_ir(workspace.rootbit_files, workspace.rootbit_manifests)
+    ir.rootbit_ir = rootbit_ir
 
     workspace_graph = build_workspace_graph(ir, workspace.rust_files)
     enrich_ir_with_cross_file_guards(ir, workspace_graph, workspace.rust_files)
@@ -279,21 +321,36 @@ def run_security_audit(
     findings.extend(native_findings)
     findings.extend(run_cross_file_detectors(ir, workspace_graph, workspace.rust_files))
     findings.extend(run_lean_detectors(lean_ir))
+    if rootbit_ir is not None:
+        findings.extend(
+            run_rootbit_detectors(
+                rootbit_ir,
+                workspace.rootbit_files,
+                workspace.rootbit_manifests,
+            )
+        )
     findings.extend(check_contract_alignment(ir, contracts))
     findings = suppress_helper_guarded_findings(findings, ir, workspace_graph)
     findings = _sort_dedupe_and_number(findings)
+    ir.rootbit_findings = [f for f in findings if f.rule_id.startswith("RB-")]
 
     raw_matched_exploits = retrieve_relevant_exploits(ir, workspace)
     matched_exploits = [_compact_matched_exploit(pb) for pb in raw_matched_exploits]
 
     aeneas_readiness = analyze_aeneas_readiness(ir)
     framework = str(native_summary.get("framework") or "")
-    if not ir.files and lean_ir and lean_ir.files:
+    if not ir.files and lean_ir and lean_ir.files and not (rootbit_ir and rootbit_ir.files):
         framework = "lean4"
+    elif not ir.files and rootbit_ir and rootbit_ir.files:
+        framework = "rootbit"
     elif not framework:
-        framework = "anchor" if ir.uses_anchor else "rust"
+        framework = (
+            "anchor"
+            if ir.uses_anchor
+            else ("rootbit" if (rootbit_ir and rootbit_ir.files) else "rust")
+        )
 
-    spec_source, spec_items = _infer_deterministic_spec(workspace, ir, lean_ir)
+    spec_source, spec_items = _infer_deterministic_spec(workspace, ir, lean_ir, rootbit_ir)
 
     llm_meta: Dict[str, Any] = {"enabled": False, "provider": None, "model": None}
     if allow_model_input:
@@ -332,6 +389,7 @@ def run_security_audit(
                 spec_items = llm_spec
             findings.extend(llm_findings)
             findings = _sort_dedupe_and_number(findings)
+            ir.rootbit_findings = [f for f in findings if f.rule_id.startswith("RB-")]
 
     counts = Counter(f.severity for f in findings)
     fv_flagged = sum(1 for f in findings if f.fv_recommendation == "verify_in_lean")
@@ -342,6 +400,17 @@ def run_security_audit(
 
     program_summary = ir.summary_dict()
     program_summary["framework"] = framework
+
+    rootbit_summary: Optional[Dict[str, Any]] = None
+    if rootbit_ir is not None and rootbit_ir.files:
+        rb_raw = dict(rootbit_ir.summary_dict())
+        rb_raw["files"] = int(rb_raw.get("rootbit_file_count", len(rootbit_ir.files)))
+        rb_raw["accounts"] = int(rb_raw.get("account_count", 0))
+        rb_raw["contracts"] = int(rb_raw.get("contract_count", 0))
+        rb_raw["invokes"] = int(rb_raw.get("invoke_count", 0))
+        rb_raw["closes"] = int(rb_raw.get("close_count", 0))
+        rb_raw["languages"] = list(workspace.languages)
+        rootbit_summary = rb_raw
 
     report: Dict[str, Any] = {
         "format": "leancat.audit.v1",
@@ -381,6 +450,8 @@ def run_security_audit(
             "completeness_of_vulnerability_discovery",
         ],
     }
+    if rootbit_summary is not None:
+        report["rootbit"] = rootbit_summary
     report["audit_sha256"] = fingerprint(
         {k: v for k, v in report.items() if k != "audit_sha256"}
     )

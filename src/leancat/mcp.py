@@ -27,6 +27,7 @@ from leancat.analyze.contracts import (
     parse_leancat_contracts,
 )
 from leancat.analyze.detectors import SEVERITY_ORDER
+from leancat.analyze.rootbit_parser import check_rootbit_toolchain
 from leancat.analyze.rust_parser import parse_program_ir
 from leancat.audit import run_security_audit
 from leancat.config import doctor_report, scrub_secrets
@@ -502,8 +503,8 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
     {
         "name": "leancat_audit",
         "description": (
-            "Run LEAN CAT's deterministic read-only Solana Rust / Lean 4 security audit "
-            "(static, deep IR, post-mortem exploit, cross-file workspace graph, and inline "
+            "Run LEAN CAT's deterministic read-only Solana Rust, Rootbit (.root), and Lean 4 security audit "
+            "(static, deep IR, post-mortem exploit, cross-file workspace graph, Rootbit RB-001..RB-008, and inline "
             "@leancat contract alignment detectors) plus formal verification triage."
         ),
         "inputSchema": {
@@ -511,7 +512,7 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Local path to a Solana Rust/Anchor/Pinocchio workspace or source file.",
+                    "description": "Local path to a Solana Rust/Anchor/Pinocchio, Rootbit (.root), or Lean 4 workspace/file.",
                 },
                 "include_tests": {
                     "type": "boolean",
@@ -669,7 +670,7 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Local path to a Solana Rust or Lean 4 workspace/file.",
+                    "description": "Local path to a Solana Rust, Rootbit (.root), or Lean 4 workspace/file.",
                 },
                 "only_theorems": {
                     "type": "array",
@@ -763,7 +764,8 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
         "name": "leancat_exploits",
         "description": (
             "Search or list LEAN CAT's 12 historic Solana exploit & Sealevel attack-class "
-            "playbooks (Wormhole, Cashio, Crema, Nirvana, Mango, Token-2022, PDA collisions, etc.)."
+            "playbooks (Wormhole, Cashio, Crema, Nirvana, Mango, Token-2022, PDA collisions, etc.) "
+            "plus Rootbit v2.5 exploit patterns (RB-001..RB-008) when queried."
         ),
         "inputSchema": {
             "type": "object",
@@ -781,7 +783,7 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
     {
         "name": "leancat_doctor",
         "description": (
-            "Inspect LEAN CAT version, Python version, Lean 4 toolchain, Aeneas/Charon "
+            "Inspect LEAN CAT version, Python version, Lean 4 toolchain, Aeneas/Charon and Rootbit "
             "availability, and strictly masked BYOK configuration (never exposes raw API keys)."
         ),
         "inputSchema": {
@@ -1328,7 +1330,7 @@ class MCPServer:
                 target_info["origin"] = str(tp)
             prog_summary = report.get("program_summary") or {}
 
-            return {
+            audit_payload: Dict[str, Any] = {
                 "format": "leancat.mcp.audit.v1",
                 "audit_sha256": report.get("audit_sha256", ""),
                 "target": target_info,
@@ -1383,6 +1385,9 @@ class MCPServer:
                     ],
                 },
             }
+            if isinstance(report.get("rootbit"), dict):
+                audit_payload["rootbit"] = report["rootbit"]
+            return audit_payload
         finally:
             ws.cleanup()
 
@@ -1740,6 +1745,15 @@ class MCPServer:
             lean_info["error"] = scrub_secrets(str(lean_info["error"]))
             report = dict(report)
             report["lean"] = lean_info
+        try:
+            rootbit_info: Dict[str, Any] = check_rootbit_toolchain()
+        except Exception as exc:
+            rootbit_info = {
+                "rootbit_installed": False,
+                "rootbit_path": None,
+                "z3_available": False,
+                "error": scrub_secrets(str(exc)),
+            }
         return {
             "format": "leancat.doctor.v1",
             "version": __version__,
@@ -1747,6 +1761,7 @@ class MCPServer:
             "mcp_protocol_versions": list(MCP_PROTOCOL_VERSIONS),
             "workspace_root": str(self.root) if self.root is not None else None,
             "allow_remote": self.allow_remote,
+            "rootbit": rootbit_info,
             **report,
         }
 

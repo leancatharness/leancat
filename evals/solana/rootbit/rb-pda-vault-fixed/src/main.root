@@ -1,0 +1,29 @@
+program vault_withdraw
+input amount:u64
+account authority signer
+account state mut owned kind:u64 authority:pubkey value:u64 custody:pubkey
+account custody mut token
+account external mut token
+callee spl "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+pda state = ["vault", authority.key]
+invariant custody.balance + external.balance == old(custody.balance) + old(external.balance)
+ensures signed(authority) == 1
+ensures derived(state) == 1
+ensures calls() == 1
+ensures state.authority == authority.key
+ensures custody.authority == state.key
+ensures state.value == old(state.value) - amount
+require amount > 0
+require state.kind == 43
+require state.authority == authority.key
+require state.custody == custody.key
+require custody.authority == state.key
+require external.authority == authority.key
+require custody.mint == external.mint
+require state.value >= amount
+require custody.balance >= amount
+require external.balance <= 18446744073709551615 - amount
+prove safe(state.value - amount) == 1
+state.value = state.value - amount
+invoke(spl, [write(custody), write(external), sign(state)], [u8(3), u64(amount)])
+accept

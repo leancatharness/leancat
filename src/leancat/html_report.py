@@ -25,6 +25,7 @@ FRAMEWORK_LABELS: Dict[str, str] = {
     "pinocchio": "Pinocchio",
     "mixed": "Mixed Solana",
     "lean4": "Lean 4",
+    "rootbit": "Rootbit",
     "rust": "Rust",
 }
 
@@ -489,7 +490,11 @@ def _render_findings_section(findings: List[Dict[str, Any]], by_sev: Dict[str, A
             fv_badge = (
                 '<span class="fv-badge fv-lean">LEAN 4 TARGET</span>'
                 if fv_rec == "verify_in_lean"
-                else '<span class="fv-badge fv-patch">PATCH IN RUST</span>'
+                else (
+                    '<span class="fv-badge fv-patch">PATCH IN ROOTBIT</span>'
+                    if rule_id.upper().startswith("RB-")
+                    else '<span class="fv-badge fv-patch">PATCH IN RUST</span>'
+                )
             )
 
             ev_files = " ".join(str(ev.get("file", "")) for ev in evidence if isinstance(ev, dict))
@@ -1109,7 +1114,7 @@ def render_html_report(
     langs = [str(x).upper() for x in (target.get("languages") or ["rust"])]
     stack_label = " + ".join(langs)
     framework_label = resolve_framework_label(audit_report)
-    if framework_label and framework_label not in ("Rust", "Lean 4"):
+    if framework_label and framework_label not in ("Rust", "Lean 4", "Rootbit"):
         stack_label += f" ({framework_label.upper()})"
     if lean_sum.get("uses_lean_svm"):
         stack_label += " (LEAN-SVM SOLANA)"
@@ -1152,6 +1157,49 @@ def render_html_report(
             f'<div><span class="m-k">partial defs</span><span class="m-v {"text-warn" if partial_cnt else "text-ok"}">{partial_cnt}</span></div>'
             f'<div><span class="m-k">Toolchain</span><span class="m-v mono">{_e(tc)}</span></div>'
             "</div></div>"
+        )
+
+    rootbit_card = ""
+    rb_sum = audit_report.get("rootbit")
+    if isinstance(rb_sum, dict) and int(rb_sum.get("files", rb_sum.get("rootbit_file_count", 0)) or 0) > 0:
+        rb_files = int(rb_sum.get("files", rb_sum.get("rootbit_file_count", 0)) or 0)
+        rb_progs_list = rb_sum.get("programs") if isinstance(rb_sum.get("programs"), list) else []
+        rb_prog_cnt = int(rb_sum.get("program_count", len(rb_progs_list)) or 0)
+        rb_accts = int(rb_sum.get("accounts", rb_sum.get("account_count", 0)) or 0)
+        rb_contracts = int(rb_sum.get("contracts", rb_sum.get("contract_count", 0)) or 0)
+        rb_invokes = int(rb_sum.get("invokes", rb_sum.get("invoke_count", 0)) or 0)
+        rb_closes = int(rb_sum.get("closes", rb_sum.get("close_count", 0)) or 0)
+        progs_html = ""
+        if rb_progs_list:
+            p_chips = "".join(
+                f'<span class="chip">{_e(p.get("name", "") if isinstance(p, dict) else p)}'
+                + (
+                    f' <span class="muted">({_e(p.get("file", ""))})</span>'
+                    if isinstance(p, dict) and p.get("file")
+                    else ""
+                )
+                + "</span>"
+                for p in rb_progs_list[:12]
+            )
+            progs_html = (
+                '<div class="detail-block" style="margin-top:10px;margin-bottom:0">'
+                '<div class="detail-label">Parsed Rootbit Programs</div>'
+                f'<div class="chip-row">{p_chips}</div></div>'
+            )
+        rootbit_card = (
+            '<div class="subpanel">'
+            '<div class="subpanel-title">Rootbit Solana DSL Summary '
+            '<span class="pill pill-lean">ROOTBIT .ROOT</span></div>'
+            '<div class="metric-inline-grid">'
+            f'<div><span class="m-k">Files</span><span class="m-v">{rb_files}</span></div>'
+            f'<div><span class="m-k">Programs</span><span class="m-v">{rb_prog_cnt}</span></div>'
+            f'<div><span class="m-k">Accounts</span><span class="m-v">{rb_accts}</span></div>'
+            f'<div><span class="m-k">Contracts</span><span class="m-v {"text-ok" if rb_contracts else ""}">{rb_contracts}</span></div>'
+            f'<div><span class="m-k">Invokes</span><span class="m-v">{rb_invokes}</span></div>'
+            f'<div><span class="m-k">Closes</span><span class="m-v">{rb_closes}</span></div>'
+            "</div>"
+            f"{progs_html}"
+            "</div>"
         )
 
     passes = llm.get("passes") if isinstance(llm, dict) else None
@@ -2152,6 +2200,7 @@ a:hover {{ text-decoration: underline; }}
       <div class="kpi-card kpi-lean"><div class="kpi-val">{int(summary.get('recommended_for_lean', 0) or 0)}</div><div class="kpi-lbl">Findings Flagged for Lean 4</div></div>
     </div>
     {lean_card}
+    {rootbit_card}
     {aeneas_card}
     {llm_card}
     {spec_html}

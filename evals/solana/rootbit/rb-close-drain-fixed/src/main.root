@@ -1,0 +1,16 @@
+program retire_vault
+input confirm:u64
+account authority signer
+account state signer mut owned kind:u64 authority:pubkey recipient:pubkey balance:u64
+account recipient mut
+ensures signed(authority) == 1
+ensures signed(state) == 1
+ensures state.authority == authority.key
+ensures recipient.key == state.recipient
+require confirm == 1
+require state.kind == 1
+require state.authority == authority.key
+require recipient.key == state.recipient
+require state.balance == 0
+close(state, recipient)
+accept

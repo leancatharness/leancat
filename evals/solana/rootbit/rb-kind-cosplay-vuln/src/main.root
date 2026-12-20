@@ -1,0 +1,12 @@
+program vault_credit
+enum Kind Empty Vault FeeConfig
+input amount:u64
+account authority signer
+account state mut owned kind:Kind authority:pubkey balance:u64
+ensures signed(authority) == 1
+ensures state.authority == authority.key
+require amount > 0
+require state.authority == authority.key
+require state.balance <= 18446744073709551615 - amount
+state.balance = state.balance + amount
+accept
