@@ -33,6 +33,7 @@ from leancat.audit import run_security_audit
 from leancat.config import doctor_report, scrub_secrets
 from leancat.ingest import ingest_target, is_github_url
 from leancat.knowledge.retriever import search_exploits
+from leancat.knowledge.rootbit_exploits import ROOTBIT_EXPLOIT_PATTERNS
 from leancat.knowledge.solana_exploits import EXPLOIT_PLAYBOOKS
 from leancat.poc import SUPPORTED_HARNESSES, generate_poc_suite
 from leancat.propose import build_fv_proposal, make_fv_approval
@@ -60,6 +61,10 @@ MCP_RESOURCE_NOT_FOUND: int = -32002
 _MAX_HEADER_LINES: int = 32
 _MAX_FINDINGS_LIMIT: int = 500
 _DEFAULT_MAX_FINDINGS: int = 50
+_MAX_FV_CANDIDATES_LIMIT: int = 200
+_DEFAULT_MAX_FV_CANDIDATES: int = 25
+_MAX_VERIFY_RESULTS_LIMIT: int = 500
+_DEFAULT_MAX_VERIFY_RESULTS: int = 100
 _MAX_GRAPH_ITEMS_LIMIT: int = 500
 _DEFAULT_GRAPH_MAX_ITEMS: int = 20
 _MAX_AENEAS_FUNCTIONS_LIMIT: int = 500
@@ -532,6 +537,16 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                     "description": f"Maximum number of findings to include (default: {_DEFAULT_MAX_FINDINGS}).",
                     "default": _DEFAULT_MAX_FINDINGS,
                 },
+                "max_candidates": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_FV_CANDIDATES_LIMIT,
+                    "description": (
+                        f"Maximum number of formal verification candidates to include "
+                        f"(default: min(max_findings, {_DEFAULT_MAX_FV_CANDIDATES}))."
+                    ),
+                    "default": _DEFAULT_MAX_FV_CANDIDATES,
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -687,6 +702,16 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                     "description": "Include test files during workspace ingestion (default: false).",
                     "default": False,
                 },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_VERIFY_RESULTS_LIMIT,
+                    "description": (
+                        f"Maximum number of theorem verification results to return "
+                        f"(1-{_MAX_VERIFY_RESULTS_LIMIT}, default: {_DEFAULT_MAX_VERIFY_RESULTS})."
+                    ),
+                    "default": _DEFAULT_MAX_VERIFY_RESULTS,
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -720,6 +745,16 @@ _TOOL_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                     "type": "boolean",
                     "description": "Include test files during workspace ingestion (default: false).",
                     "default": False,
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_VERIFY_RESULTS_LIMIT,
+                    "description": (
+                        f"Maximum number of theorem verification results to return "
+                        f"(1-{_MAX_VERIFY_RESULTS_LIMIT}, default: {_DEFAULT_MAX_VERIFY_RESULTS})."
+                    ),
+                    "default": _DEFAULT_MAX_VERIFY_RESULTS,
                 },
                 "summary_only": {
                     "type": "boolean",
@@ -928,7 +963,8 @@ class MCPServer:
             self.root = None
 
         self._playbooks_by_id: Dict[str, Dict[str, Any]] = {
-            str(pb["id"]): _sanitize_playbook(pb) for pb in EXPLOIT_PLAYBOOKS
+            str(pb["id"]): _sanitize_playbook(pb)
+            for pb in (*EXPLOIT_PLAYBOOKS, *ROOTBIT_EXPLOIT_PATTERNS)
         }
         self._tool_handlers = {
             "leancat_audit": self._tool_audit,
@@ -1276,7 +1312,9 @@ class MCPServer:
         }
 
     def _tool_audit(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        _reject_unknown_args(args, ("path", "include_tests", "severity", "max_findings"))
+        _reject_unknown_args(
+            args, ("path", "include_tests", "severity", "max_findings", "max_candidates")
+        )
         target = self._resolve_target_path(args.get("path"))
         include_tests = _validate_bool(args.get("include_tests"), "include_tests", False)
 
@@ -1296,6 +1334,14 @@ class MCPServer:
             default=_DEFAULT_MAX_FINDINGS,
             minimum=1,
             maximum=_MAX_FINDINGS_LIMIT,
+        )
+        default_cand_cap = min(max_findings, _DEFAULT_MAX_FV_CANDIDATES)
+        max_candidates = _validate_int_range(
+            args.get("max_candidates"),
+            "max_candidates",
+            default=default_cand_cap,
+            minimum=1,
+            maximum=_MAX_FV_CANDIDATES_LIMIT,
         )
 
         ws = ingest_target(
@@ -1329,6 +1375,20 @@ class MCPServer:
                 target_info["name"] = tp.name
                 target_info["origin"] = str(tp)
             prog_summary = report.get("program_summary") or {}
+
+            all_candidates = [
+                {
+                    "id": str(c.get("id", "")),
+                    "priority": str(c.get("priority", "")),
+                    "title": str(c.get("title", "")),
+                    "verification_tier": str(c.get("verification_tier", "")),
+                    "lean_signature": str(c.get("lean_signature", "")),
+                    "related_findings": list(c.get("related_findings") or []),
+                }
+                for c in (proposal.get("candidates") or [])
+                if isinstance(c, dict)
+            ]
+            returned_candidates = all_candidates[:max_candidates]
 
             audit_payload: Dict[str, Any] = {
                 "format": "leancat.mcp.audit.v1",
@@ -1367,22 +1427,14 @@ class MCPServer:
                 "findings": returned,
                 "formal_verification": {
                     "proposal_sha256": proposal.get("proposal_sha256", ""),
-                    "candidate_count": len(proposal.get("candidates") or []),
+                    "candidate_count": len(all_candidates),
+                    "total_candidates": len(all_candidates),
+                    "candidates_returned": len(returned_candidates),
+                    "candidates_truncated": len(all_candidates) > len(returned_candidates),
                     "patch_only_count": int(
                         (proposal.get("triage") or {}).get("patch_only_count", 0) or 0
                     ),
-                    "candidates": [
-                        {
-                            "id": str(c.get("id", "")),
-                            "priority": str(c.get("priority", "")),
-                            "title": str(c.get("title", "")),
-                            "verification_tier": str(c.get("verification_tier", "")),
-                            "lean_signature": str(c.get("lean_signature", "")),
-                            "related_findings": list(c.get("related_findings") or []),
-                        }
-                        for c in (proposal.get("candidates") or [])
-                        if isinstance(c, dict)
-                    ],
+                    "candidates": returned_candidates,
                 },
             }
             if isinstance(report.get("rootbit"), dict):
@@ -1480,8 +1532,21 @@ class MCPServer:
         )
         try:
             report, _ir = run_security_audit(ws, allow_model_input=False)
+            raw_findings = list(report.get("findings") or [])
+            skipped_rootbit = 0
+            eligible_findings: List[Dict[str, Any]] = []
+            for finding in raw_findings:
+                if (
+                    isinstance(finding, dict)
+                    and str(finding.get("rule_id") or "").strip().upper().startswith("RB-")
+                ):
+                    skipped_rootbit += 1
+                    continue
+                eligible_findings.append(finding)
+            poc_report = dict(report)
+            poc_report["findings"] = eligible_findings
             suite = generate_poc_suite(
-                report,
+                poc_report,
                 finding_ids=finding_ids,
                 harness=harness,
             )
@@ -1491,6 +1556,11 @@ class MCPServer:
             result = dict(suite)
             if ws.source_kind == "local_files" and not is_github_url(target):
                 result["target"] = Path(target).name
+            if not returned_pocs and skipped_rootbit > 0:
+                result["note"] = (
+                    f"Rust exploit PoC harnesses are not generated for Rootbit (.root) findings "
+                    f"(skipped {skipped_rootbit} RB-* finding(s); use leancat_verify for Lean 4 formal verification)."
+                )
             result["pocs"] = returned_pocs
             result["poc_count"] = len(returned_pocs)
             result["total_pocs"] = total_pocs
@@ -1531,12 +1601,19 @@ class MCPServer:
 
     def _tool_verify(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _reject_unknown_args(
-            args, ("path", "only_theorems", "candidate_ids", "include_tests")
+            args, ("path", "only_theorems", "candidate_ids", "include_tests", "max_results")
         )
         target = self._resolve_target_path(args.get("path"))
         include_tests = _validate_bool(args.get("include_tests"), "include_tests", False)
         only_theorems = _validate_str_list(args.get("only_theorems"), "only_theorems")
         candidate_ids = _validate_str_list(args.get("candidate_ids"), "candidate_ids")
+        max_results = _validate_int_range(
+            args.get("max_results"),
+            "max_results",
+            default=_DEFAULT_MAX_VERIFY_RESULTS,
+            minimum=1,
+            maximum=_MAX_VERIFY_RESULTS_LIMIT,
+        )
 
         ws = ingest_target(
             [target], include_tests=include_tests, ancestor_boundary=self.root
@@ -1559,6 +1636,12 @@ class MCPServer:
                 verdict_out=None,
             )
             payload = dict(result)
+            all_results = list(payload.get("results") or [])
+            returned_results = all_results[:max_results]
+            payload["results"] = returned_results
+            payload["total_results"] = len(all_results)
+            payload["results_returned"] = len(returned_results)
+            payload["results_truncated"] = len(all_results) > len(returned_results)
             target_info = dict(report.get("target") or {})
             if ws.source_kind == "local_files" and not is_github_url(target):
                 tp = Path(target)

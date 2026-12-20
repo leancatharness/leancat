@@ -730,16 +730,26 @@ def render_markdown_report(
 
     if fv_proposal is not None:
         triage = fv_proposal["triage"]
+        lang_set = {str(lang).lower() for lang in langs}
+        if "rootbit" in lang_set and "rust" not in lang_set:
+            patch_lang_md = "Rootbit"
+            ir_lang_md = "Rootbit"
+        elif "rootbit" in lang_set and "rust" in lang_set:
+            patch_lang_md = "Source (Rust / Rootbit)"
+            ir_lang_md = "workspace"
+        else:
+            patch_lang_md = "Rust"
+            ir_lang_md = "Rust"
         lines.extend([
             f"## {sec_num}. Proposed Formal Verification Plan (Lean 4)",
             "",
             f"- **Proposal Digest:** {_md_code(fv_proposal['proposal_sha256'][:16])}",
-            f"- **Patch in Rust Only:** {triage['patch_only_count']} finding(s)",
+            f"- **Patch in {patch_lang_md} Only:** {triage['patch_only_count']} finding(s)",
             f"- **Proposed Lean 4 Targets:** {triage['lean_candidate_count']} property group(s)",
             "",
         ])
         if triage["patch_only_findings"]:
-            lines.append("### Findings Best Fixed Directly in Rust (Not Worth Formal Proof Overhead)")
+            lines.append(f"### Findings Best Fixed Directly in {patch_lang_md} (Not Worth Formal Proof Overhead)")
             lines.append("")
             for item in triage["patch_only_findings"]:
                 lines.append(
@@ -751,7 +761,7 @@ def render_markdown_report(
         lines.append("")
         cands = fv_proposal.get("candidates", [])
         if not cands:
-            lines.append("No high-ROI Lean 4 candidates were inferred from the parsed Rust IR.")
+            lines.append(f"No high-ROI Lean 4 candidates were inferred from the parsed {ir_lang_md} IR.")
             lines.append("")
         else:
             for c in cands:
@@ -1109,10 +1119,19 @@ def render_terminal_proposal(
     approved: bool = False,
 ) -> None:
     triage = proposal["triage"]
+    prop_langs = {
+        str(x).lower() for x in ((proposal.get("target") or {}).get("languages") or [])
+    }
+    if "rootbit" in prop_langs and "rust" not in prop_langs:
+        patch_only_lbl = "Rootbit-only"
+    elif "rootbit" in prop_langs and "rust" in prop_langs:
+        patch_only_lbl = "source-only"
+    else:
+        patch_only_lbl = "Rust-only"
     view.header(
         "02 · PROPOSED LEAN 4 VERIFICATION PLAN",
         f"{proposal['target']['name']}  /  {triage['lean_candidate_count']} Lean target(s)  ·  "
-        f"{triage['patch_only_count']} Rust-only patch(es)",
+        f"{triage['patch_only_count']} {patch_only_lbl} patch(es)",
     )
     view.para(
         f"Proposal {proposal['proposal_sha256'][:12]}   ·   {'APPROVED' if approved else 'AWAITING APPROVAL'}",

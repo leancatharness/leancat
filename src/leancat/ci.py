@@ -110,20 +110,32 @@ def _write_text_nosymlink(out_path: Path, content: str, *, overwrite: bool = Tru
         handle.write(content)
 
 
+def _has_rootbit_sources(audit_report: Dict[str, Any]) -> bool:
+    langs = [str(x).lower() for x in ((audit_report.get("target") or {}).get("languages") or [])]
+    if "rootbit" in langs:
+        return True
+    rb_sum = audit_report.get("rootbit")
+    return isinstance(rb_sum, dict) and int(
+        rb_sum.get("files", rb_sum.get("rootbit_file_count", 0)) or 0
+    ) > 0
+
+
 def _pr_framework_label(audit_report: Dict[str, Any]) -> str:
     label = resolve_framework_label(audit_report)
     lean_sum = audit_report.get("lean_summary") or {}
     has_lean = int(lean_sum.get("lean_file_count", 0) or 0) > 0
+    has_rootbit = _has_rootbit_sources(audit_report)
     langs = [str(x).lower() for x in ((audit_report.get("target") or {}).get("languages") or [])]
+    parts: List[str] = []
     if label:
-        if has_lean and "lean" not in label.lower():
-            return f"{label} + Lean 4"
-        return label
-    if has_lean and "rust" not in langs:
-        return "Lean 4"
-    if has_lean:
-        return "Rust + Lean 4"
-    return "Solana Rust"
+        parts.append(label)
+    elif "rust" in langs or (not has_lean and not has_rootbit):
+        parts.append("Rust" if (has_lean or has_rootbit) else "Solana Rust")
+    if has_rootbit and not any("rootbit" in p.lower() for p in parts):
+        parts.append("Rootbit")
+    if has_lean and not any("lean" in p.lower() for p in parts):
+        parts.append("Lean 4")
+    return " + ".join(parts) if parts else "Solana Rust"
 
 
 def should_fail_ci(
@@ -249,26 +261,32 @@ def render_pr_comment(
         )
         lines.append("")
 
-    # Aeneas Rust-to-Lean Readiness
+    langs = [str(x).lower() for x in (target.get("languages") or [])]
+    has_rootbit = _has_rootbit_sources(audit_report)
+    is_pure_rootbit = has_rootbit and ("rust" not in langs)
+
+    # Aeneas Rust-to-Lean Readiness (omit on pure-Rootbit targets with no Rust functions)
     aeneas = audit_report.get("aeneas_readiness")
-    lines.append("### Aeneas Rust-to-Lean 4 Readiness")
-    lines.append("")
-    if isinstance(aeneas, dict) and int(aeneas.get("total_functions", 0) or 0) > 0:
-        ready_cnt = int(aeneas.get("ready_count", 0) or 0)
-        refac_cnt = int(aeneas.get("refactorable_count", 0) or 0)
-        incomp_cnt = int(aeneas.get("incompatible_count", 0) or 0)
-        total_fns = int(aeneas.get("total_functions", 0) or 0)
-        lines.append(
-            f"- **{ready_cnt}** ready · **{refac_cnt}** refactorable · "
-            f"**{incomp_cnt}** incompatible ({total_fns} Rust function(s) analyzed)"
-        )
-        ready_fns = [fn for fn in (aeneas.get("ready_functions") or []) if isinstance(fn, dict)]
-        if ready_fns:
-            names = ", ".join(_md_code(fn.get("name", "")) for fn in ready_fns[:6])
-            lines.append(f"- **Ready functions:** {names}")
-    else:
-        lines.append("- **0** ready · **0** refactorable (no Rust functions analyzed)")
-    lines.append("")
+    has_aeneas_fns = isinstance(aeneas, dict) and int(aeneas.get("total_functions", 0) or 0) > 0
+    if not is_pure_rootbit or has_aeneas_fns:
+        lines.append("### Aeneas Rust-to-Lean 4 Readiness")
+        lines.append("")
+        if has_aeneas_fns:
+            ready_cnt = int(aeneas.get("ready_count", 0) or 0)
+            refac_cnt = int(aeneas.get("refactorable_count", 0) or 0)
+            incomp_cnt = int(aeneas.get("incompatible_count", 0) or 0)
+            total_fns = int(aeneas.get("total_functions", 0) or 0)
+            lines.append(
+                f"- **{ready_cnt}** ready · **{refac_cnt}** refactorable · "
+                f"**{incomp_cnt}** incompatible ({total_fns} Rust function(s) analyzed)"
+            )
+            ready_fns = [fn for fn in (aeneas.get("ready_functions") or []) if isinstance(fn, dict)]
+            if ready_fns:
+                names = ", ".join(_md_code(fn.get("name", "")) for fn in ready_fns[:6])
+                lines.append(f"- **Ready functions:** {names}")
+        else:
+            lines.append("- **0** ready · **0** refactorable (no Rust functions analyzed)")
+        lines.append("")
 
     # Lean 4 Verification Status
     lines.append("### Lean 4 Verification Status")
@@ -297,9 +315,15 @@ def render_pr_comment(
         cands = fv_proposal.get("candidates") or []
         triage = fv_proposal.get("triage") or {}
         patch_only = int(triage.get("patch_only_count", 0) or 0)
+        if is_pure_rootbit:
+            patch_lbl = "Rootbit-only"
+        elif has_rootbit and "rust" in langs:
+            patch_lbl = "source-only"
+        else:
+            patch_lbl = "Rust-only"
         lines.append(
             f"- **Proposed Lean 4 Targets:** **{len(cands)}** candidate(s) "
-            f"({patch_only} finding(s) triaged as Rust-only patches). "
+            f"({patch_only} finding(s) triaged as {patch_lbl} patches). "
             "Approve & pass `--proposal` + `--approval` to enforce Lean 4 proofs in CI."
         )
     lines.append("")

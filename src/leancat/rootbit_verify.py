@@ -23,6 +23,7 @@ _VULN_RULE_IDS = frozenset({
     "RB-007",
 })
 
+_U8_MAX = 255
 _U64_MAX = 18446744073709551615
 _I64_MAX = 9223372036854775807
 
@@ -38,7 +39,8 @@ _LEAN4_RESERVED = frozenset({
     "notation", "local", "scoped", "include", "omit", "extern", "implemented_by",
     "native_decide", "csimp", "run_cmd", "State", "Vault", "TransferState",
     "SwapState", "PoolState", "RangeState", "AccountState", "CloseState",
-    "OracleState", "VaultPdaState", "VaultCpiState", "U64_MAX", "I64_MAX",
+    "OracleState", "VaultPdaState", "VaultCpiState", "T22ExtState",
+    "U64_MAX", "I64_MAX", "BASE_MAX",
 })
 
 _FORBIDDEN_SUBSTRINGS = (
@@ -130,12 +132,57 @@ def _all_assign_text(prog: RootbitProgram) -> str:
     return "\n".join(f"{a.target} = {a.expr}" for a in prog.assigns)
 
 
+def _range_base_max(base_type: Any) -> int:
+    return _U8_MAX if str(base_type or "").strip() == "u8" else _U64_MAX
+
+
+def _is_invalid_range_bounds(low: int, high: int, base_type: Any) -> bool:
+    return low < 0 or high < 0 or low > high or high > _range_base_max(base_type)
+
+
+def _nonneg_int(spec: Dict[str, Any], key: str, default: int) -> int:
+    raw = spec.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid boolean for model_spec.{key}: {raw!r}")
+    val = int(raw)
+    if val < 0:
+        raise ValueError(f"invalid negative integer for model_spec.{key}: {val}")
+    return val
+
+
+def _conj_proj(var: str, idx: int, total: int) -> str:
+    """Return Lean 4 projection term for index `idx` of a right-associated `total`-conjunction."""
+    if total <= 1:
+        return var
+    if idx == total - 1:
+        return var + (".2" * idx)
+    return var + (".2" * idx) + ".1"
+
+
+def _extract_t22_op(prog: Optional[RootbitProgram]) -> str:
+    """Return the primary Token-2022 operation kind for an RB-005 finding."""
+    if prog is None:
+        return "transfer_checked"
+    kinds = [inv.kind for inv in prog.invokes]
+    if "transfer_checked" in kinds:
+        return "transfer_checked"
+    if "transfer_fee_checked" in kinds:
+        return "transfer_fee_checked"
+    if "burn_checked" in kinds:
+        return "burn_checked"
+    if "mint_to_checked" in kinds:
+        return "mint_to_checked"
+    if "invoke" in kinds:
+        return "invoke"
+    return "transfer_checked"
+
+
 def _extract_max_oracle_age(prog: RootbitProgram) -> int:
     for req in prog.requires:
         m = re.search(r"-\s*[A-Za-z_][A-Za-z0-9_]*\.(?:updated|updated_at|publish_time|timestamp|last_updated|posted)\s*<=\s*(\d+)", req.condition)
         if m:
             val = int(m.group(1))
-            if val > 0:
+            if val >= 0:
                 return val
     return 20
 
@@ -175,24 +222,52 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
     ]
 
     # 1. Named integer range type program (e.g., examples/v25/fees.root: `type Bps = u64 0..10000`)
-    if prog.range_types and not token_invokes and not prog.closes:
-        rt: RootbitRangeType = prog.range_types[0]
-        owned_required = any(a.is_mut and a.is_owned for a in prog.accounts)
-        return (
-            "range_type",
+    # Inspect ALL declared range types so an invalid/reversed/out-of-bounds range is never ignored.
+    if prog.range_types:
+        all_ranges_spec = [
             {
-                "profile": "range_type",
-                "type_name": _sanitize_ident(rt.name, "RangeVal"),
-                "raw_type_name": rt.name,
-                "base_type": rt.base_type,
-                "low": int(rt.low),
-                "high": int(rt.high),
-                "owned_required": owned_required,
-            },
+                "type_name": _sanitize_ident(r.name, "RangeVal"),
+                "raw_type_name": r.name,
+                "base_type": "u8" if str(r.base_type).strip() == "u8" else "u64",
+                "low": int(r.low),
+                "high": int(r.high),
+            }
+            for r in prog.range_types
+        ]
+        invalid_rt: Optional[RootbitRangeType] = next(
+            (r for r in prog.range_types if _is_invalid_range_bounds(int(r.low), int(r.high), r.base_type)),
+            None,
         )
+        if invalid_rt is not None or (not token_invokes and not prog.closes):
+            rt: RootbitRangeType = invalid_rt if invalid_rt is not None else prog.range_types[0]
+            owned_required = any(a.is_mut and a.is_owned for a in prog.accounts)
+            return (
+                "range_type",
+                {
+                    "profile": "range_type",
+                    "type_name": _sanitize_ident(rt.name, "RangeVal"),
+                    "raw_type_name": rt.name,
+                    "base_type": "u8" if str(rt.base_type).strip() == "u8" else "u64",
+                    "low": int(rt.low),
+                    "high": int(rt.high),
+                    "owned_required": owned_required,
+                    "invalid_range": invalid_rt is not None,
+                    "all_ranges": all_ranges_spec,
+                },
+            )
 
     # 2. Oracle-validated settlement / liquidation (e.g., protocols/pyth.root, rb-oracle-stale-fixed)
-    if has_clockvar and len(token_invokes) >= 2:
+    # Require actual oracle/clock usage in requires/assigns so programs with unused feed/time accounts
+    # (such as protocols/{swap,stake,fill}.root) are not misclassified as oracle settlements.
+    body_text = f"{req_text}\n{assign_text}"
+    uses_clock_ts = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\.unix_timestamp\b", body_text))
+    uses_oracle_feed = bool(
+        re.search(
+            r"\b[A-Za-z_][A-Za-z0-9_]*\.(?:price|updated|updated_at|publish_time)\b",
+            body_text,
+        )
+    )
+    if has_clockvar and (uses_clock_ts or uses_oracle_feed) and len(token_invokes) >= 2:
         max_age = _extract_max_oracle_age(prog)
         has_conf_guard = bool(re.search(r"\bconfidence\b|\bconf\b", req_text))
         has_debt_zero = bool(re.search(r"\.debt\s*=\s*0\b", assign_text))
@@ -208,7 +283,32 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
             },
         )
 
-    # 3. Two-leg SPL swap / AMM / stake / repay / fill (e.g., verified/swap.root, stake/repay/fill)
+    # 3. Single-pair PDA-signed vault transfer (e.g., examples/vault.root with if/else single invoke per branch,
+    # or rb-pda-vault-fixed with a single invoke)
+    token_acct_names = {a.name for a in prog.accounts if a.is_token or a.is_token2022}
+    is_single_pair_branching_vault = (
+        bool(prog.pdas)
+        and bool(token_invokes)
+        and (
+            len(token_invokes) == 1
+            or (prog.has_branches and len(token_acct_names) <= 2)
+        )
+    )
+    if is_single_pair_branching_vault:
+        is_withdraw = bool(re.search(r"\.value\s*=\s*[^=\n]*-", assign_text))
+        is_deposit = bool(re.search(r"\.value\s*=\s*[^=\n]*\+", assign_text))
+        return (
+            "pda_vault",
+            {
+                "profile": "pda_vault",
+                "has_pda": True,
+                "supports_deposit": is_deposit,
+                "supports_withdraw": is_withdraw or not is_deposit,
+                "invoke_count": 1,
+            },
+        )
+
+    # 4. Two-leg SPL swap / AMM / stake / repay / fill (e.g., verified/swap.root, protocols/{swap,stake,fill}.root)
     if len(token_invokes) >= 2:
         has_cp_inv = bool(
             re.search(r"\.balance\s*\*\s*[A-Za-z_][A-Za-z0-9_]*\.balance\s*>=", contract_text)
@@ -217,8 +317,12 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
             re.search(r"\*\s*3\s*/\s*1000", contract_text)
             or re.search(r"\*\s*3\s*/\s*1000", assign_text)
         )
+        has_amm_cp_formula = bool(
+            re.search(r"\*\s*(?:997|9970)\b", assign_text)
+            and re.search(r"\*\s*(?:1000|10000)\s*\+", assign_text)
+        )
         has_amm_997 = bool(re.search(r"\*\s*997\b", assign_text))
-        if has_cp_inv or (has_fee_3_1000 and has_amm_997):
+        if has_cp_inv or (has_fee_3_1000 and has_amm_997) or has_amm_cp_formula:
             return (
                 "swap_amm",
                 {
@@ -233,7 +337,7 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
             )
         # Other two-leg pool transitions (stake, repay, fill)
         value_mode = "add"
-        if re.search(r"\.value\s*=\s*[^=\n]*-", assign_text):
+        if re.search(r"\.(?:value|principal)\s*=\s*[^=\n]*-", assign_text):
             value_mode = "sub"
         return (
             "two_leg_pool",
@@ -245,7 +349,7 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
             },
         )
 
-    # 4. Safe account closure (e.g., rb-close-drain-fixed)
+    # 5. Safe account closure (e.g., rb-close-drain-fixed)
     if prog.closes:
         cl = prog.closes[0]
         state_acct = acct_map.get(cl.state_account)
@@ -262,22 +366,7 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
             },
         )
 
-    # 5. Single-leg PDA-signed vault transfer (e.g., examples/vault.root, rb-pda-vault-fixed)
-    if len(token_invokes) == 1 and prog.pdas:
-        is_withdraw = bool(re.search(r"\.value\s*=\s*[^=\n]*-", assign_text))
-        is_deposit = bool(re.search(r"\.value\s*=\s*[^=\n]*\+", assign_text))
-        return (
-            "pda_vault",
-            {
-                "profile": "pda_vault",
-                "has_pda": True,
-                "supports_deposit": is_deposit,
-                "supports_withdraw": is_withdraw or not is_deposit,
-                "invoke_count": 1,
-            },
-        )
-
-    # 6. Direct two-account balance transfer or Token-2022 transfer_checked (transfer.root, rb-token22-fee-fixed)
+    # 6. Direct two-account balance transfer or Token-2022 transfer_checked / transfer_fee_checked
     has_bal_conservation_inv = bool(
         re.search(
             r"([A-Za-z_][A-Za-z0-9_]*)\.balance\s*\+\s*([A-Za-z_][A-Za-z0-9_]*)\.balance\s*==",
@@ -291,8 +380,24 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
     if (has_bal_conservation_inv and len(bal_accts) >= 2) or (
         has_t22 and any(inv.kind in {"transfer_checked", "transfer_fee_checked"} for inv in prog.invokes)
     ):
-        has_fee_ext_guard = "TransferFeeConfig" in req_text
-        has_hook_ext_guard = "TransferHook" in req_text
+        rejects_t22_fee = bool(
+            re.search(r"\bhas_extension\s*\([^,]+,\s*TransferFeeConfig\s*\)\s*==\s*0\b", req_text)
+        )
+        requires_t22_fee = bool(
+            re.search(r"\bhas_extension\s*\([^,]+,\s*TransferFeeConfig\s*\)\s*==\s*1\b", req_text)
+        )
+        uses_transfer_fee_checked = any(inv.kind == "transfer_fee_checked" for inv in prog.invokes)
+        rejects_t22_hook = bool(
+            re.search(r"\bhas_extension\s*\([^,]+,\s*TransferHook\s*\)\s*==\s*0\b", req_text)
+        )
+        rejects_t22_cpi_guard = bool(
+            re.search(r"\bhas_extension\s*\([^,]+,\s*CpiGuard\s*\)\s*==\s*0\b", req_text)
+        )
+        t22_fee_mode = (
+            "fee_enabled"
+            if (uses_transfer_fee_checked or requires_t22_fee)
+            else ("fee_rejected" if rejects_t22_fee else "none")
+        )
         return (
             "balance_transfer",
             {
@@ -300,8 +405,11 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
                 "src_name": bal_accts[0].name if len(bal_accts) >= 1 else "source",
                 "dst_name": bal_accts[1].name if len(bal_accts) >= 2 else "destination",
                 "is_token2022": has_t22,
-                "guards_t22_fee": has_fee_ext_guard,
-                "guards_t22_hook": has_hook_ext_guard,
+                "t22_fee_mode": t22_fee_mode,
+                "guards_t22_fee": rejects_t22_fee,
+                "requires_t22_fee": requires_t22_fee,
+                "guards_t22_hook": rejects_t22_hook,
+                "guards_t22_cpi_guard": rejects_t22_cpi_guard,
                 "has_signer": any(a.is_signer for a in prog.accounts),
             },
         )
@@ -315,6 +423,8 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
             for a in mut_owned
         )
         has_signer = any(a.is_signer for a in prog.accounts)
+        auth_alt = "|".join(sorted(_AUTHORITY_NAMES))
+        has_auth_req = bool(re.search(rf"\.(?:{auth_alt})\s*==", req_text))
         has_sub = bool(re.search(r"\.(?:balance|amount|value)\s*=\s*[^=\n]*-", assign_text))
         has_add = bool(re.search(r"\.(?:balance|amount|value)\s*=\s*[^=\n]*\+", assign_text))
         op_mode = "sub" if has_sub else ("add" if has_add else "set")
@@ -324,7 +434,7 @@ def _detect_contract_profile(prog: RootbitProgram) -> Optional[Tuple[str, Dict[s
                 "profile": "owned_state_transition",
                 "has_owned": bool(mut_owned),
                 "has_signer": has_signer,
-                "has_auth_binding": has_auth_field and has_signer,
+                "has_auth_binding": has_auth_field and has_signer and has_auth_req,
                 "has_kind_check": has_kind_check,
                 "expected_kind": expected_kind,
                 "op_mode": op_mode,
@@ -339,6 +449,21 @@ def _profile_summary_strings(prog: RootbitProgram, profile: str, spec: Dict[str,
     pname = prog.name
     ident = _sanitize_ident(pname, "prog")
     if profile == "balance_transfer":
+        t22_fee_mode = str(spec.get("t22_fee_mode") or "none")
+        if spec.get("is_token2022") and t22_fee_mode == "fee_enabled":
+            return (
+                f"Rootbit Token-2022 fee-bearing transfer conservation proof for `{pname}`",
+                (
+                    f"Every accepted `transfer_fee_checked` execution of `{pname}` enforces Token-2022 "
+                    f"TransferFeeConfig accounting (`src' + dst' + withheldFee' = src + dst + withheldFee`), "
+                    f"credits exact net `amount - fee`, avoids `u64` underflow/overflow, and admits eligible progress."
+                ),
+                (
+                    "Proves universal fee-inclusive Token-2022 balance conservation and checked `u64` "
+                    "arithmetic directly in the Lean 4 kernel with zero `sorryAx`."
+                ),
+                f"theorem {ident}_conserves_total_with_fee (s s' : TransferState) (amt fee : Nat) : s'.srcBal + s'.dstBal + s'.withheldFee = s.srcBal + s.dstBal + s.withheldFee",
+            )
         ext_note = " with Token-2022 fee/hook extensions disabled" if spec.get("is_token2022") else ""
         return (
             f"Rootbit balance conservation & overflow-free transfer proof for `{pname}`",
@@ -507,6 +632,21 @@ def _vuln_summary_strings(
             f"theorem {ident}_rb004_pda_vault_counterexample : ∃ s amt s', (s.pdaDerived = false ∨ s.custodyOwner ≠ s.stateKey ∨ s.custodyMint ≠ s.externalMint) ∧ ...",
         )
     if rule_id == "RB-005":
+        t22_op = _extract_t22_op(prog)
+        if t22_op in {"burn_checked", "mint_to_checked", "transfer_fee_checked"}:
+            return (
+                f"Rootbit `RB-005` unguarded Token-2022 `{t22_op}` extension counterexample for `{target_name}`",
+                (
+                    f"Proves an explicit exploit witness where an unguarded Token-2022 `{t22_op}` operation "
+                    f"in `{target_name}` executes against a mint with active `PermanentDelegate`, `TransferHook`, "
+                    f"or `CpiGuard` extensions."
+                ),
+                (
+                    "Formally proves the unguarded Token-2022 TLV extension counterexample in Lean 4 and "
+                    "verifies that explicit `has_extension(mint, ...) == 0` guards block unexpected extensions."
+                ),
+                f"theorem {ident}_rb005_t22_unguarded_extension_counterexample : ∃ s out, (s.permanentDelegateExt = true ∨ s.transferHookExt = true ∨ s.cpiGuardExt = true) ∧ ...",
+            )
         return (
             f"Rootbit `RB-005` Token-2022 fee/hook accounting discrepancy counterexample for `{target_name}`",
             (
@@ -604,7 +744,9 @@ def build_rootbit_fv_candidates(
             mut_non_token = [a for a in prog.accounts if a.is_mut and not (a.is_token or a.is_token2022 or a.is_mint2022)]
             missing_owned = any(not a.is_owned for a in mut_non_token)
             req_text = _all_require_text(prog)
-            missing_auth = not bool(re.search(r"\.(?:authority|owner|admin)\s*==", req_text))
+            auth_alt = "|".join(sorted(_AUTHORITY_NAMES))
+            has_signer_acct = any(a.is_signer for a in prog.accounts)
+            missing_auth = (not has_signer_acct) or (not bool(re.search(rf"\.(?:{auth_alt})\s*==", req_text)))
 
         model_spec: Dict[str, Any] = {
             "kind": "rootbit_vuln_counterexample",
@@ -615,6 +757,8 @@ def build_rootbit_fv_candidates(
             "missing_owned": missing_owned,
             "missing_auth": missing_auth,
         }
+        if rule_id == "RB-005":
+            model_spec["t22_op"] = _extract_t22_op(prog)
         if prog is not None and rule_id == "RB-006":
             model_spec["max_age"] = _extract_max_oracle_age(prog)
 
@@ -719,6 +863,105 @@ def _thm(ns: str, short_name: str, status: str, summary: str) -> Dict[str, str]:
 
 def _emit_balance_transfer_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
     is_t22 = bool(spec.get("is_token2022", False))
+    t22_fee_mode = str(spec.get("t22_fee_mode") or "none")
+    has_signer = bool(spec.get("has_signer", True))
+
+    if is_t22 and t22_fee_mode == "fee_enabled":
+        requires_t22_fee = bool(spec.get("requires_t22_fee", False))
+        guards_cpi_guard = bool(spec.get("guards_t22_cpi_guard", False))
+        guard_parts: List[Tuple[str, str]] = []
+        if has_signer:
+            guard_parts.append(("s.signed = true", "signed"))
+        if requires_t22_fee:
+            guard_parts.append(("s.feeExt = true", "fee_ext"))
+        if guards_cpi_guard:
+            guard_parts.append(("s.cpiGuardOff = true", "cpi_guard"))
+        guard_parts.extend([
+            ("0 < amt", "pos"),
+            ("fee ≤ amt", "fee_le"),
+            ("amt ≤ s.srcBal", "src_le"),
+            ("s.dstBal + (amt - fee) ≤ U64_MAX", "dst_ov"),
+            ("s.withheldFee + fee ≤ U64_MAX", "fee_ov"),
+        ])
+        total = len(guard_parts)
+        idx_map = {lbl: i for i, (_, lbl) in enumerate(guard_parts)}
+        cond_expr = " ∧ ".join(expr for expr, _ in guard_parts)
+
+        sec_labels = [lbl for _, lbl in guard_parts if lbl in {"signed", "fee_ext", "cpi_guard"}]
+        sec_props = [expr for expr, lbl in guard_parts if lbl in {"signed", "fee_ext", "cpi_guard"}]
+        sec_projs = [_conj_proj("hcond", idx_map[lbl], total) for lbl in sec_labels]
+
+        post_props = sec_props + [
+            "s'.dstBal = s.dstBal + (amt - fee)",
+            "s'.withheldFee = s.withheldFee + fee",
+            "s'.dstBal ≤ U64_MAX",
+        ]
+        post_projs = sec_projs + ["rfl", "rfl", _conj_proj("hcond", idx_map["dst_ov"], total)]
+
+        lines = [
+            f"namespace {ns}",
+            f"def U64_MAX : Nat := {_U64_MAX}",
+            "",
+            "structure TransferState where",
+            "  srcBal : Nat",
+            "  dstBal : Nat",
+            "  withheldFee : Nat",
+            "  signed : Bool",
+            "  feeExt : Bool",
+            "  cpiGuardOff : Bool",
+            "  deriving DecidableEq",
+            "",
+            f"def {fn}_step (s : TransferState) (amt fee : Nat) : Option TransferState :=",
+            f"  if {cond_expr} then",
+            "    some { s with srcBal := s.srcBal - amt, dstBal := s.dstBal + (amt - fee), withheldFee := s.withheldFee + fee }",
+            "  else",
+            "    none",
+            "",
+            f"theorem {fn}_conserves_total_with_fee (s s' : TransferState) (amt fee : Nat)",
+            f"    (h : {fn}_step s amt fee = some s') :",
+            "    s'.srcBal + s'.dstBal + s'.withheldFee = s.srcBal + s.dstBal + s.withheldFee := by",
+            f"  unfold {fn}_step at h",
+            "  split at h",
+            "  · rename_i hcond",
+            "    cases h",
+            "    dsimp",
+            f"    have hfee : fee ≤ amt := {_conj_proj('hcond', idx_map['fee_le'], total)}",
+            f"    have hle : amt ≤ s.srcBal := {_conj_proj('hcond', idx_map['src_le'], total)}",
+            "    omega",
+            "  · cases h",
+            "",
+            f"theorem {fn}_ensures_fee_ext_and_net_credit (s s' : TransferState) (amt fee : Nat)",
+            f"    (h : {fn}_step s amt fee = some s') :",
+            f"    {' ∧ '.join(post_props)} := by",
+            f"  unfold {fn}_step at h",
+            "  split at h",
+            "  · rename_i hcond",
+            "    cases h",
+            f"    exact ⟨{', '.join(post_projs)}⟩",
+            "  · cases h",
+            "",
+            f"theorem {fn}_eligible_progress :",
+            f"    ∃ s s' : TransferState, {fn}_step s 1000 25 = some s' := by",
+            "  refine ⟨⟨5000, 100, 0, true, true, true⟩, ⟨4000, 1075, 25, true, true, true⟩, ?_⟩",
+            f"  simp [{fn}_step, U64_MAX]",
+            "",
+            f"#print axioms {fn}_conserves_total_with_fee",
+            f"#print axioms {fn}_ensures_fee_ext_and_net_credit",
+            f"#print axioms {fn}_eligible_progress",
+            f"end {ns}",
+        ]
+        ext_summary = (
+            "TransferFeeConfig extension required (== 1), exact net amount credited, and withheld fee accounted within u64 bounds"
+            if requires_t22_fee
+            else "Token-2022 transfer_fee_checked credits exact net amount and accounts withheld fee within u64 bounds"
+        )
+        thms = [
+            _thm(ns, f"{fn}_conserves_total_with_fee", "proved", "Token-2022 transfer_fee_checked strictly conserves total balance including withheld fee (src' + dst' + fee' = src + dst + fee)"),
+            _thm(ns, f"{fn}_ensures_fee_ext_and_net_credit", "proved", ext_summary),
+            _thm(ns, f"{fn}_eligible_progress", "proved", "Non-vacuous progress: valid fee-bearing Token-2022 transfer succeeds"),
+        ]
+        return "\n".join(lines), thms
+
     lines = [
         f"namespace {ns}",
         f"def U64_MAX : Nat := {_U64_MAX}",
@@ -739,9 +982,45 @@ def _emit_balance_transfer_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tupl
         f"def {fn}_step (s : TransferState) (amt : Nat) : Option TransferState :=",
     ])
     if is_t22:
+        guards_fee = bool(spec.get("guards_t22_fee", True))
+        guards_hook = bool(spec.get("guards_t22_hook", True))
+        guard_parts_t22: List[Tuple[str, str]] = []
+        if has_signer:
+            guard_parts_t22.append(("s.signed = true", "signed"))
+        if guards_fee:
+            guard_parts_t22.append(("s.feeExt = false", "fee_off"))
+        if guards_hook:
+            guard_parts_t22.append(("s.hookExt = false", "hook_off"))
+        guard_parts_t22.extend([
+            ("0 < amt", "pos"),
+            ("amt ≤ s.srcBal", "src_le"),
+            ("s.dstBal + amt ≤ U64_MAX", "dst_ov"),
+        ])
+        tot = len(guard_parts_t22)
+        imap = {lbl: i for i, (_, lbl) in enumerate(guard_parts_t22)}
+        cond_t22 = " ∧ ".join(expr for expr, _ in guard_parts_t22)
+        sec_lbls = [lbl for _, lbl in guard_parts_t22 if lbl in {"signed", "fee_off", "hook_off"}]
+        sec_exprs = [expr for expr, lbl in guard_parts_t22 if lbl in {"signed", "fee_off", "hook_off"}]
+        sec_prjs = [_conj_proj("hcond", imap[lbl], tot) for lbl in sec_lbls]
+        clean_exprs = sec_exprs + ["s'.dstBal = s.dstBal + amt", "s'.dstBal ≤ U64_MAX"]
+        clean_prjs = sec_prjs + ["rfl", _conj_proj("hcond", imap["dst_ov"], tot)]
+
+        prog_hyps: List[str] = []
+        prog_simps: List[str] = [f"{fn}_step"]
+        if has_signer:
+            prog_hyps.append("(hsig : s.signed = true)")
+            prog_simps.append("hsig")
+        if guards_fee:
+            prog_hyps.append("(hfee : s.feeExt = false)")
+            prog_simps.append("hfee")
+        if guards_hook:
+            prog_hyps.append("(hhook : s.hookExt = false)")
+            prog_simps.append("hhook")
+        prog_hyps.extend(["(hpos : 0 < amt)", "(hle : amt ≤ s.srcBal)", "(hov : s.dstBal + amt ≤ U64_MAX)"])
+        prog_simps.extend(["hpos", "hle", "hov"])
+
         lines.extend([
-            "  if s.signed = true ∧ s.feeExt = false ∧ s.hookExt = false ∧",
-            "     0 < amt ∧ amt ≤ s.srcBal ∧ s.dstBal + amt ≤ U64_MAX then",
+            f"  if {cond_t22} then",
             "    some { s with srcBal := s.srcBal - amt, dstBal := s.dstBal + amt }",
             "  else",
             "    none",
@@ -754,26 +1033,24 @@ def _emit_balance_transfer_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tupl
             "  · rename_i hcond",
             "    cases h",
             "    dsimp",
-            "    have hle : amt ≤ s.srcBal := hcond.2.2.2.2.1",
+            f"    have hle : amt ≤ s.srcBal := {_conj_proj('hcond', imap['src_le'], tot)}",
             "    omega",
             "  · cases h",
             "",
             f"theorem {fn}_ensures_signed_and_t22_clean (s s' : TransferState) (amt : Nat)",
             f"    (h : {fn}_step s amt = some s') :",
-            "    s.signed = true ∧ s.feeExt = false ∧ s.hookExt = false ∧",
-            "      s'.dstBal = s.dstBal + amt ∧ s'.dstBal ≤ U64_MAX := by",
+            f"    {' ∧ '.join(clean_exprs)} := by",
             f"  unfold {fn}_step at h",
             "  split at h",
             "  · rename_i hcond",
             "    cases h",
-            "    exact ⟨hcond.1, hcond.2.1, hcond.2.2.1, rfl, hcond.2.2.2.2.2⟩",
+            f"    exact ⟨{', '.join(clean_prjs)}⟩",
             "  · cases h",
             "",
             f"theorem {fn}_eligible_progress (s : TransferState) (amt : Nat)",
-            "    (hsig : s.signed = true) (hfee : s.feeExt = false) (hhook : s.hookExt = false)",
-            "    (hpos : 0 < amt) (hle : amt ≤ s.srcBal) (hov : s.dstBal + amt ≤ U64_MAX) :",
+            f"    {' '.join(prog_hyps)} :",
             f"    {fn}_step s amt = some {{ s with srcBal := s.srcBal - amt, dstBal := s.dstBal + amt }} := by",
-            f"  simp [{fn}_step, hsig, hfee, hhook, hpos, hle, hov]",
+            f"  simp [{', '.join(prog_simps)}]",
             "",
             f"#print axioms {fn}_conserves_total",
             f"#print axioms {fn}_ensures_signed_and_t22_clean",
@@ -782,7 +1059,7 @@ def _emit_balance_transfer_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tupl
         ])
         thms = [
             _thm(ns, f"{fn}_conserves_total", "proved", "Token-2022 transfer strictly conserves total balance (src' + dst' = src + dst)"),
-            _thm(ns, f"{fn}_ensures_signed_and_t22_clean", "proved", "Signer verified, fee/hook extensions disabled, exact credit within u64 bounds"),
+            _thm(ns, f"{fn}_ensures_signed_and_t22_clean", "proved", "Signer verified, guarded Token-2022 fee/hook extensions disabled, exact credit within u64 bounds"),
             _thm(ns, f"{fn}_eligible_progress", "proved", "Non-vacuous progress: every eligible guarded transfer succeeds"),
         ]
     else:
@@ -834,7 +1111,8 @@ def _emit_balance_transfer_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tupl
     return "\n".join(lines), thms
 
 
-def _emit_swap_amm_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+def _emit_swap_amm_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+    has_fee_acc = bool(spec.get("has_fee_accounting", True))
     lines = [
         f"namespace {ns}",
         "structure SwapState where",
@@ -847,17 +1125,28 @@ def _emit_swap_amm_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, 
         "  eBal : Nat",
         "  dBal : Nat",
         "  fBal : Nat",
-        "  vaultValue : Nat",
+    ]
+    if has_fee_acc:
+        lines.append("  vaultValue : Nat")
+    lines.extend([
         "  deriving DecidableEq",
         "",
         f"def {fn}_quote (cBal dBal n : Nat) : Nat :=",
         "  (dBal * (n * 997)) / (cBal * 1000 + n * 997)",
         "",
-        f"def {fn}_fee (n : Nat) : Nat := (n * 3) / 1000",
-        "",
+    ])
+    if has_fee_acc:
+        lines.extend([
+            f"def {fn}_fee (n : Nat) : Nat := (n * 3) / 1000",
+            "",
+        ])
+    lines.extend([
         f"def {fn}_step (s : SwapState) (n minimum : Nat) : Option SwapState :=",
         f"  let q := {fn}_quote s.cBal s.dBal n",
-        f"  let fee := {fn}_fee n",
+    ])
+    if has_fee_acc:
+        lines.append(f"  let fee := {fn}_fee n")
+    lines.extend([
         "  if s.userSigned = true ∧ s.pdaDerived = true ∧ s.authMatch = true ∧",
         "     s.custodyAuthMatch = true ∧ s.mintValid = true ∧",
         "     0 < n ∧ n ≤ s.eBal ∧ 0 < s.cBal ∧ 0 < s.dBal ∧",
@@ -867,8 +1156,11 @@ def _emit_swap_amm_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, 
         "      cBal := s.cBal + n,",
         "      eBal := s.eBal - n,",
         "      dBal := s.dBal - q,",
-        "      fBal := s.fBal + q,",
-        "      vaultValue := s.vaultValue + fee",
+        "      fBal := s.fBal + q" + ("," if has_fee_acc else ""),
+    ])
+    if has_fee_acc:
+        lines.append("      vaultValue := s.vaultValue + fee")
+    lines.extend([
         "    }",
         "  else",
         "    none",
@@ -887,21 +1179,50 @@ def _emit_swap_amm_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, 
         "    constructor <;> omega",
         "  · cases h",
         "",
-        f"theorem {fn}_fee_accounting_and_min_out (s s' : SwapState) (n minimum : Nat)",
-        f"    (h : {fn}_step s n minimum = some s') :",
-        "    s'.vaultValue = s.vaultValue + (n * 3) / 1000 ∧",
-        "      s'.cBal = s.cBal + n ∧ s'.fBal ≥ s.fBal + minimum := by",
-        f"  unfold {fn}_step at h",
-        "  dsimp at h",
-        "  split at h",
-        "  · rename_i hcond",
-        "    cases h",
-        "    dsimp",
-        f"    have hmin : minimum ≤ {fn}_quote s.cBal s.dBal n := hcond.2.2.2.2.2.2.2.2.2.2.1",
-        f"    refine ⟨rfl, rfl, ?_⟩",
-        "    omega",
-        "  · cases h",
-        "",
+    ])
+    if has_fee_acc:
+        lines.extend([
+            f"theorem {fn}_fee_accounting_and_min_out (s s' : SwapState) (n minimum : Nat)",
+            f"    (h : {fn}_step s n minimum = some s') :",
+            "    s'.vaultValue = s.vaultValue + (n * 3) / 1000 ∧",
+            "      s'.cBal = s.cBal + n ∧ s'.fBal ≥ s.fBal + minimum := by",
+            f"  unfold {fn}_step at h",
+            "  dsimp at h",
+            "  split at h",
+            "  · rename_i hcond",
+            "    cases h",
+            "    dsimp",
+            f"    have hmin : minimum ≤ {fn}_quote s.cBal s.dBal n := hcond.2.2.2.2.2.2.2.2.2.2.1",
+            "    refine ⟨rfl, rfl, ?_⟩",
+            "    omega",
+            "  · cases h",
+            "",
+        ])
+        fee_thm_name = f"{fn}_fee_accounting_and_min_out"
+        fee_thm_desc = "Exact 30 bps protocol fee accounting (n * 3 / 1000) and minimum output bound hold"
+        prog_witness = "⟨true, true, true, true, true, 10000, 5000, 10000, 0, 100⟩"
+    else:
+        lines.extend([
+            f"theorem {fn}_min_out_and_input_credit (s s' : SwapState) (n minimum : Nat)",
+            f"    (h : {fn}_step s n minimum = some s') :",
+            "    s'.cBal = s.cBal + n ∧ s'.fBal ≥ s.fBal + minimum := by",
+            f"  unfold {fn}_step at h",
+            "  dsimp at h",
+            "  split at h",
+            "  · rename_i hcond",
+            "    cases h",
+            "    dsimp",
+            f"    have hmin : minimum ≤ {fn}_quote s.cBal s.dBal n := hcond.2.2.2.2.2.2.2.2.2.2.1",
+            "    refine ⟨rfl, ?_⟩",
+            "    omega",
+            "  · cases h",
+            "",
+        ])
+        fee_thm_name = f"{fn}_min_out_and_input_credit"
+        fee_thm_desc = "Exact input reserve credit and slippage minimum-output bound hold"
+        prog_witness = "⟨true, true, true, true, true, 10000, 5000, 10000, 0⟩"
+
+    lines.extend([
         f"theorem {fn}_signer_pda_and_authority (s s' : SwapState) (n minimum : Nat)",
         f"    (h : {fn}_step s n minimum = some s') :",
         "    s.userSigned = true ∧ s.pdaDerived = true ∧ s.authMatch = true ∧",
@@ -945,18 +1266,18 @@ def _emit_swap_amm_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, 
         "",
         f"theorem {fn}_eligible_progress :",
         f"    ∃ s s' : SwapState, {fn}_step s 1000 1 = some s' := by",
-        "  refine ⟨⟨true, true, true, true, true, 10000, 5000, 10000, 0, 100⟩, _, rfl⟩",
+        f"  refine ⟨{prog_witness}, _, rfl⟩",
         "",
         f"#print axioms {fn}_conserves_token_legs",
-        f"#print axioms {fn}_fee_accounting_and_min_out",
+        f"#print axioms {fee_thm_name}",
         f"#print axioms {fn}_signer_pda_and_authority",
         f"#print axioms {fn}_constant_product_invariant",
         f"#print axioms {fn}_eligible_progress",
         f"end {ns}",
-    ]
+    ])
     thms = [
         _thm(ns, f"{fn}_conserves_token_legs", "proved", "Both SPL token legs strictly conserve total balances across swap"),
-        _thm(ns, f"{fn}_fee_accounting_and_min_out", "proved", "Exact 30 bps protocol fee accounting (n * 3 / 1000) and minimum output bound hold"),
+        _thm(ns, fee_thm_name, "proved", fee_thm_desc),
         _thm(ns, f"{fn}_signer_pda_and_authority", "proved", "User signature, canonical PDA derivation, custody authorities, and mint bindings enforced"),
         _thm(ns, f"{fn}_constant_product_invariant", "proved", "Constant-product invariant c' * d' >= c * d holds universally for all positive reserves"),
         _thm(ns, f"{fn}_eligible_progress", "proved", "Non-vacuous progress: concrete valid swap transitions cleanly"),
@@ -1046,9 +1367,83 @@ def _emit_two_leg_pool_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[st
 
 def _emit_range_type_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
     tname = _sanitize_ident(spec.get("type_name"), "RangeVal")
-    lo = int(spec.get("low", 0))
-    hi = int(spec.get("high", 10000))
+    base_raw = str(spec.get("base_type") or "u64").strip()
+    base_ident = "u8" if base_raw == "u8" else "u64"
+    lo = _nonneg_int(spec, "low", 0)
+    hi = _nonneg_int(spec, "high", 10000)
     owned_req = bool(spec.get("owned_required", True))
+
+    # Validate ALL declared range types if provided in spec
+    raw_all = spec.get("all_ranges")
+    if isinstance(raw_all, list):
+        for entry in raw_all:
+            if not isinstance(entry, dict):
+                continue
+            r_lo = _nonneg_int(entry, "low", 0)
+            r_hi = _nonneg_int(entry, "high", 0)
+            r_base = "u8" if str(entry.get("base_type") or "u64").strip() == "u8" else "u64"
+            if r_lo > r_hi or r_hi > _range_base_max(r_base):
+                tname = _sanitize_ident(entry.get("type_name") or entry.get("raw_type_name"), tname)
+                base_ident = r_base
+                lo, hi = r_lo, r_hi
+                break
+
+    base_max = _range_base_max(base_ident)
+
+    # Invalid reversed interval (lo > hi): prove interval is empty (COUNTEREXAMPLE_PROVED)
+    if lo > hi:
+        lines = [
+            f"namespace {ns}",
+            f"abbrev {fn}_in_{tname} (x : Nat) : Prop := {lo} ≤ x ∧ x ≤ {hi}",
+            "",
+            f"theorem {fn}_invalid_empty_range_{tname} (x : Nat) :",
+            f"    ¬ {fn}_in_{tname} x := by",
+            "  intro h",
+            f"  unfold {fn}_in_{tname} at h",
+            "  omega",
+            "",
+            f"#print axioms {fn}_invalid_empty_range_{tname}",
+            f"end {ns}",
+        ]
+        thms = [
+            _thm(
+                ns,
+                f"{fn}_invalid_empty_range_{tname}",
+                "disproved_in_model",
+                f"Counterexample proved: reversed range type {tname} ({lo}..{hi}) is empty and admits no valid values",
+            ),
+        ]
+        return "\n".join(lines), thms
+
+    # Invalid upper bound exceeding base_type max (u8: 255, u64: 2^64-1): COUNTEREXAMPLE_PROVED
+    if hi > base_max:
+        lines = [
+            f"namespace {ns}",
+            f"def BASE_MAX : Nat := {base_max}",
+            "",
+            f"abbrev {fn}_in_{tname} (x : Nat) : Prop := {lo} ≤ x ∧ x ≤ {hi}",
+            "",
+            f"theorem {fn}_range_exceeds_{base_ident}_{tname} :",
+            f"    ∃ x : Nat, {fn}_in_{tname} x ∧ x > BASE_MAX := by",
+            f"  refine ⟨{hi}, ?_, ?_⟩",
+            f"  · unfold {fn}_in_{tname}",
+            "    omega",
+            "  · unfold BASE_MAX",
+            "    omega",
+            "",
+            f"#print axioms {fn}_range_exceeds_{base_ident}_{tname}",
+            f"end {ns}",
+        ]
+        thms = [
+            _thm(
+                ns,
+                f"{fn}_range_exceeds_{base_ident}_{tname}",
+                "disproved_in_model",
+                f"Counterexample proved: range type {tname} ({lo}..{hi}) exceeds {base_ident} maximum ({base_max})",
+            ),
+        ]
+        return "\n".join(lines), thms
+
     lines = [
         f"namespace {ns}",
         "structure RangeState where",
@@ -1056,14 +1451,14 @@ def _emit_range_type_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str,
         "  fieldVal : Nat",
         "  deriving DecidableEq",
         "",
-        f"def {fn}_in_{tname} (x : Nat) : Prop := {lo} ≤ x ∧ x ≤ {hi}",
+        f"abbrev {fn}_in_{tname} (x : Nat) : Prop := {lo} ≤ x ∧ x ≤ {hi}",
         "",
         f"def {fn}_step (s : RangeState) (requested : Nat) : Option RangeState :=",
     ]
     if owned_req:
-        cond = f"s.owned = true ∧ {lo} ≤ s.fieldVal ∧ s.fieldVal ≤ {hi} ∧ {lo} ≤ requested ∧ requested ≤ {hi}"
+        cond = f"s.owned = true ∧ {fn}_in_{tname} s.fieldVal ∧ {fn}_in_{tname} requested"
     else:
-        cond = f"{lo} ≤ s.fieldVal ∧ s.fieldVal ≤ {hi} ∧ {lo} ≤ requested ∧ requested ≤ {hi}"
+        cond = f"{fn}_in_{tname} s.fieldVal ∧ {fn}_in_{tname} requested"
     lines.extend([
         f"  if {cond} then",
         "    some { s with fieldVal := requested }",
@@ -1072,12 +1467,12 @@ def _emit_range_type_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str,
         "",
         f"theorem {fn}_preserves_{tname}_range (s s' : RangeState) (requested : Nat)",
         f"    (h : {fn}_step s requested = some s') :",
-        f"    {lo} ≤ s'.fieldVal ∧ s'.fieldVal ≤ {hi} ∧ s'.fieldVal = requested" + (" ∧ s.owned = true" if owned_req else "") + " := by",
+        f"    {fn}_in_{tname} s'.fieldVal ∧ s'.fieldVal = requested" + (" ∧ s.owned = true" if owned_req else "") + " := by",
         f"  unfold {fn}_step at h",
         "  split at h",
         "  · rename_i hcond",
         "    cases h",
-        "    exact ⟨hcond.2.2.2.1, hcond.2.2.2.2, rfl, hcond.1⟩" if owned_req else "    exact ⟨hcond.2.2.1, hcond.2.2.2, rfl⟩",
+        "    exact ⟨hcond.2.2, rfl, hcond.1⟩" if owned_req else "    exact ⟨hcond.2, rfl⟩",
         "  · cases h",
         "",
         f"theorem {fn}_rejects_above_{tname} (s : RangeState) (requested : Nat)",
@@ -1085,32 +1480,56 @@ def _emit_range_type_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str,
         f"  unfold {fn}_step",
         "  split",
         "  · rename_i hcond",
-        "    have hle : requested ≤ " + str(hi) + " := " + ("hcond.2.2.2.2" if owned_req else "hcond.2.2.2"),
+        f"    have hle : requested ≤ {hi} := " + ("hcond.2.2.2" if owned_req else "hcond.2.2"),
         "    omega",
         "  · rfl",
         "",
-        f"theorem {fn}_eligible_progress (s : RangeState) (requested : Nat)",
-        ("    (hown : s.owned = true)" if owned_req else "    (hlo0 : " + str(lo) + " ≤ s.fieldVal)"),
-        (f"    (hlo0 : {lo} ≤ s.fieldVal) (hhi0 : s.fieldVal ≤ {hi})" if owned_req else f"    (hhi0 : s.fieldVal ≤ {hi})"),
-        f"    (hlo : {lo} ≤ requested) (hhi : requested ≤ {hi}) :",
-        f"    {fn}_step s requested = some {{ s with fieldVal := requested }} := by",
-        f"  simp [{fn}_step, " + ("hown, " if owned_req else "") + "hlo0, hhi0, hlo, hhi]",
-        "",
-        f"#print axioms {fn}_preserves_{tname}_range",
-        f"#print axioms {fn}_rejects_above_{tname}",
-        f"#print axioms {fn}_eligible_progress",
-        f"end {ns}",
     ])
     thms = [
         _thm(ns, f"{fn}_preserves_{tname}_range", "proved", f"Named range type {tname} ({lo}..{hi}) is strictly preserved on every write"),
         _thm(ns, f"{fn}_rejects_above_{tname}", "proved", f"Values strictly above {hi} are rejected without truncation"),
-        _thm(ns, f"{fn}_eligible_progress", "proved", f"Non-vacuous progress: every valid in-range {tname} update succeeds"),
     ]
+    if lo > 0:
+        lines.extend([
+            f"theorem {fn}_rejects_below_{tname} (s : RangeState) (requested : Nat)",
+            f"    (hlt : requested < {lo}) : {fn}_step s requested = none := by",
+            f"  unfold {fn}_step",
+            "  split",
+            "  · rename_i hcond",
+            f"    have hge : {lo} ≤ requested := " + ("hcond.2.2.1" if owned_req else "hcond.2.1"),
+            "    omega",
+            "  · rfl",
+            "",
+        ])
+        thms.append(
+            _thm(ns, f"{fn}_rejects_below_{tname}", "proved", f"Values strictly below {lo} are rejected without underflow")
+        )
+
+    lines.extend([
+        f"theorem {fn}_eligible_progress :",
+        "    ∃ s : RangeState, ∃ requested : Nat, ∃ s' : RangeState,",
+        f"      {fn}_in_{tname} requested ∧ {fn}_step s requested = some s' := by",
+        f"  have hin : {fn}_in_{tname} {lo} := ⟨Nat.le_refl _, by omega⟩",
+        f"  refine ⟨⟨true, {lo}⟩, {lo}, ⟨true, {lo}⟩, hin, ?_⟩",
+        f"  simp [{fn}_step, hin]",
+        "",
+        f"#print axioms {fn}_preserves_{tname}_range",
+        f"#print axioms {fn}_rejects_above_{tname}",
+    ])
+    if lo > 0:
+        lines.append(f"#print axioms {fn}_rejects_below_{tname}")
+    lines.extend([
+        f"#print axioms {fn}_eligible_progress",
+        f"end {ns}",
+    ])
+    thms.append(
+        _thm(ns, f"{fn}_eligible_progress", "proved", f"Non-vacuous existential progress: a valid in-range {tname} update succeeds")
+    )
     return "\n".join(lines), thms
 
 
 def _emit_oracle_settlement_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
-    max_age = int(spec.get("max_age", 20))
+    max_age = _nonneg_int(spec, "max_age", 20)
     lines = [
         f"namespace {ns}",
         f"def I64_MAX : Nat := {_I64_MAX}",
@@ -1290,7 +1709,55 @@ def _emit_pda_vault_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, 
     return "\n".join(lines), thms
 
 
-def _emit_safe_close_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+def _emit_safe_close_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+    state_is_owned = bool(spec.get("state_is_owned", True))
+    state_is_signer = bool(spec.get("state_is_signer", True))
+    has_auth_signer = bool(spec.get("has_separate_authority_signer", True))
+
+    caller_param = "caller" if has_auth_signer else "_caller"
+    auth_param = "authSigned" if has_auth_signer else "_authSigned"
+    state_sig_param = "stateSigned" if state_is_signer else "_stateSigned"
+
+    guard_parts: List[Tuple[str, str]] = []
+    if state_is_owned:
+        guard_parts.append(("s.owned = true", "owned"))
+    guard_parts.append(("s.closed = false", "open"))
+    if has_auth_signer:
+        guard_parts.append(("authSigned = true", "auth_signed"))
+    if state_is_signer:
+        guard_parts.append(("stateSigned = true", "state_signed"))
+    if has_auth_signer:
+        guard_parts.append(("caller = s.authority", "auth_match"))
+    guard_parts.append(("recipient = s.expectedRecipient", "recip"))
+
+    total = len(guard_parts)
+    idx_map = {lbl: i for i, (_, lbl) in enumerate(guard_parts)}
+    cond_expr = " ∧ ".join(expr for expr, _ in guard_parts)
+
+    post_labels = [lbl for _, lbl in guard_parts if lbl != "open"]
+    post_exprs = [expr for expr, lbl in guard_parts if lbl != "open"] + [
+        "s'.closed = true",
+        "drained = s.lamports",
+    ]
+    post_projs = [_conj_proj("hcond", idx_map[lbl], total) for lbl in post_labels] + ["rfl", "rfl"]
+
+    prog_hyps: List[str] = []
+    prog_simps: List[str] = [f"{fn}_close"]
+    if state_is_owned:
+        prog_hyps.append("(hown : s.owned = true)")
+        prog_simps.append("hown")
+    prog_hyps.append("(hopen : s.closed = false)")
+    prog_simps.append("hopen")
+
+    active_desc_parts: List[str] = []
+    if state_is_owned:
+        active_desc_parts.append("program ownership")
+    if has_auth_signer:
+        active_desc_parts.append("authority signer")
+    if state_is_signer:
+        active_desc_parts.append("state signer")
+    active_desc_parts.append("bound recipient")
+
     lines = [
         f"namespace {ns}",
         "structure CloseState where",
@@ -1301,9 +1768,8 @@ def _emit_safe_close_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str
         "  closed : Bool",
         "  deriving DecidableEq",
         "",
-        f"def {fn}_close (s : CloseState) (caller recipient : Nat) (authSigned stateSigned : Bool) : Option (CloseState × Nat) :=",
-        "  if s.owned = true ∧ s.closed = false ∧ authSigned = true ∧ stateSigned = true ∧",
-        "     caller = s.authority ∧ recipient = s.expectedRecipient then",
+        f"def {fn}_close (s : CloseState) ({caller_param} recipient : Nat) ({auth_param} {state_sig_param} : Bool) : Option (CloseState × Nat) :=",
+        f"  if {cond_expr} then",
         "    some ({ s with lamports := 0, closed := true }, s.lamports)",
         "  else",
         "    none",
@@ -1311,14 +1777,12 @@ def _emit_safe_close_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str
         f"theorem {fn}_close_only_bound_beneficiary (s s' : CloseState) (caller recipient drained : Nat)",
         "    (authSigned stateSigned : Bool)",
         f"    (h : {fn}_close s caller recipient authSigned stateSigned = some (s', drained)) :",
-        "    s.owned = true ∧ authSigned = true ∧ stateSigned = true ∧",
-        "      caller = s.authority ∧ recipient = s.expectedRecipient ∧",
-        "      s'.closed = true ∧ drained = s.lamports := by",
+        f"    {' ∧ '.join(post_exprs)} := by",
         f"  unfold {fn}_close at h",
         "  split at h",
         "  · rename_i hcond",
         "    cases h",
-        "    exact ⟨hcond.1, hcond.2.2.1, hcond.2.2.2.1, hcond.2.2.2.2.1, hcond.2.2.2.2.2, rfl, rfl⟩",
+        f"    exact ⟨{', '.join(post_projs)}⟩",
         "  · cases h",
         "",
         f"theorem {fn}_close_rejects_arbitrary_recipient (s : CloseState) (caller recipient : Nat)",
@@ -1327,12 +1791,12 @@ def _emit_safe_close_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str
         f"  unfold {fn}_close",
         "  split",
         "  · rename_i hcond",
-        "    exact False.elim (hne hcond.2.2.2.2.2)",
+        f"    exact False.elim (hne {_conj_proj('hcond', idx_map['recip'], total)})",
         "  · rfl",
         "",
-        f"theorem {fn}_close_eligible_progress (s : CloseState) (hown : s.owned = true) (hopen : s.closed = false) :",
+        f"theorem {fn}_close_eligible_progress (s : CloseState) {' '.join(prog_hyps)} :",
         f"    {fn}_close s s.authority s.expectedRecipient true true = some ({{ s with lamports := 0, closed := true }}, s.lamports) := by",
-        f"  simp [{fn}_close, hown, hopen]",
+        f"  simp [{', '.join(prog_simps)}]",
         "",
         f"#print axioms {fn}_close_only_bound_beneficiary",
         f"#print axioms {fn}_close_rejects_arbitrary_recipient",
@@ -1340,7 +1804,7 @@ def _emit_safe_close_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str
         f"end {ns}",
     ]
     thms = [
-        _thm(ns, f"{fn}_close_only_bound_beneficiary", "proved", "Account closure enforces program ownership, signatures, authority, and bound recipient"),
+        _thm(ns, f"{fn}_close_only_bound_beneficiary", "proved", f"Account closure enforces {', '.join(active_desc_parts)}"),
         _thm(ns, f"{fn}_close_rejects_arbitrary_recipient", "proved", "Any recipient distinct from state.recipient is universally rejected"),
         _thm(ns, f"{fn}_close_eligible_progress", "proved", "Non-vacuous progress: authorized closure to the bound beneficiary succeeds"),
     ]
@@ -1348,8 +1812,72 @@ def _emit_safe_close_proof(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str
 
 
 def _emit_owned_state_transition_proof(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
-    expected_kind = int(spec.get("expected_kind", 1))
+    has_owned = bool(spec.get("has_owned", True))
+    has_signer = bool(spec.get("has_signer", True))
+    has_auth_binding = bool(spec.get("has_auth_binding", True))
+    has_kind_check = bool(spec.get("has_kind_check", True))
+    expected_kind = _nonneg_int(spec, "expected_kind", 1)
     op_mode = str(spec.get("op_mode", "sub"))
+
+    caller_param = "caller" if has_auth_binding else "_caller"
+    signed_param = "signed" if has_signer else "_signed"
+
+    guard_parts: List[Tuple[str, str]] = []
+    if has_owned:
+        guard_parts.append(("s.owned = true", "owned"))
+    if has_kind_check:
+        guard_parts.append((f"s.kind = {expected_kind}", "kind"))
+    if has_signer:
+        guard_parts.append(("signed = true", "signed"))
+    if has_auth_binding:
+        guard_parts.append(("caller = s.authority", "auth"))
+
+    if op_mode == "sub":
+        guard_parts.append(("0 < amt", "pos"))
+        guard_parts.append(("amt ≤ s.balance", "bal_bound"))
+        next_expr = "{ s with balance := s.balance - amt }"
+        bal_prop = "s'.balance = s.balance - amt ∧ amt ≤ s.balance ∧ s'.balance + amt = s.balance"
+    elif op_mode == "add":
+        guard_parts.append(("0 < amt", "pos"))
+        guard_parts.append(("s.balance + amt ≤ U64_MAX", "bal_bound"))
+        next_expr = "{ s with balance := s.balance + amt }"
+        bal_prop = "s'.balance = s.balance + amt ∧ s'.balance ≤ U64_MAX"
+    else:
+        guard_parts.append(("amt ≤ U64_MAX", "bal_bound"))
+        next_expr = "{ s with balance := amt }"
+        bal_prop = "s'.balance = amt ∧ s'.balance ≤ U64_MAX"
+
+    total = len(guard_parts)
+    idx_map = {lbl: i for i, (_, lbl) in enumerate(guard_parts)}
+    cond_expr = " ∧ ".join(expr for expr, _ in guard_parts)
+    bal_proj = _conj_proj("hcond", idx_map["bal_bound"], total)
+
+    if op_mode == "sub":
+        bal_proof = [
+            f"    have hle : amt ≤ s.balance := {bal_proj}",
+            "    exact ⟨rfl, hle, Nat.sub_add_cancel hle⟩",
+        ]
+    else:
+        bal_proof = [f"    exact ⟨rfl, {bal_proj}⟩"]
+
+    prog_hyps: List[str] = ["(s : AccountState)", "(amt : Nat)"]
+    prog_simps: List[str] = [f"{fn}_step"]
+    if has_owned:
+        prog_hyps.append("(hown : s.owned = true)")
+        prog_simps.append("hown")
+    if has_kind_check:
+        prog_hyps.append(f"(hk : s.kind = {expected_kind})")
+        prog_simps.append("hk")
+    if op_mode == "sub":
+        prog_hyps.extend(["(hpos : 0 < amt)", "(hle : amt ≤ s.balance)"])
+        prog_simps.extend(["hpos", "hle"])
+    elif op_mode == "add":
+        prog_hyps.extend(["(hpos : 0 < amt)", "(hov : s.balance + amt ≤ U64_MAX)"])
+        prog_simps.extend(["hpos", "hov"])
+    else:
+        prog_hyps.append("(hov : amt ≤ U64_MAX)")
+        prog_simps.append("hov")
+
     lines = [
         f"namespace {ns}",
         f"def U64_MAX : Nat := {_U64_MAX}",
@@ -1361,62 +1889,47 @@ def _emit_owned_state_transition_proof(ns: str, fn: str, spec: Dict[str, Any]) -
         "  balance : Nat",
         "  deriving DecidableEq",
         "",
-        f"def {fn}_step (s : AccountState) (caller : Nat) (signed : Bool) (amt : Nat) : Option AccountState :=",
+        f"def {fn}_step (s : AccountState) ({caller_param} : Nat) ({signed_param} : Bool) (amt : Nat) : Option AccountState :=",
+        f"  if {cond_expr} then",
+        f"    some {next_expr}",
+        "  else",
+        "    none",
+        "",
     ]
-    if op_mode == "sub":
+
+    thms: List[Dict[str, str]] = []
+    sec_labels = [lbl for _, lbl in guard_parts if lbl in {"owned", "kind", "signed", "auth"}]
+    sec_exprs = [expr for expr, lbl in guard_parts if lbl in {"owned", "kind", "signed", "auth"}]
+    if sec_labels:
+        sec_projs = [_conj_proj("hcond", idx_map[lbl], total) for lbl in sec_labels]
+        exact_term = sec_projs[0] if len(sec_projs) == 1 else f"⟨{', '.join(sec_projs)}⟩"
+        guard_names = {
+            "owned": "program ownership",
+            "kind": f"discriminant kind={expected_kind}",
+            "signed": "signer check",
+            "auth": "authority binding",
+        }
         lines.extend([
-            f"  if s.owned = true ∧ s.kind = {expected_kind} ∧ signed = true ∧ caller = s.authority ∧",
-            "     0 < amt ∧ amt ≤ s.balance then",
-            "    some { s with balance := s.balance - amt }",
-            "  else",
-            "    none",
+            f"theorem {fn}_owned_auth_and_kind (s s' : AccountState) (caller amt : Nat) (signed : Bool)",
+            f"    (h : {fn}_step s caller signed amt = some s') :",
+            f"    {' ∧ '.join(sec_exprs)} := by",
+            f"  unfold {fn}_step at h",
+            "  split at h",
+            "  · rename_i hcond",
+            f"    exact {exact_term}",
+            "  · cases h",
+            "",
         ])
-        bal_prop = "s'.balance = s.balance - amt ∧ amt ≤ s.balance ∧ s'.balance + amt = s.balance"
-        bal_proof = [
-            "    have hle : amt ≤ s.balance := hcond.2.2.2.2.2",
-            "    exact ⟨rfl, hle, Nat.sub_add_cancel hle⟩",
-        ]
-        prog_sig = "(s : AccountState) (amt : Nat) (hown : s.owned = true) (hk : s.kind = " + str(expected_kind) + ") (hpos : 0 < amt) (hle : amt ≤ s.balance)"
-        prog_rhs = "{ s with balance := s.balance - amt }"
-        prog_simp = f"{fn}_step, hown, hk, hpos, hle"
-    elif op_mode == "add":
-        lines.extend([
-            f"  if s.owned = true ∧ s.kind = {expected_kind} ∧ signed = true ∧ caller = s.authority ∧",
-            "     0 < amt ∧ s.balance + amt ≤ U64_MAX then",
-            "    some { s with balance := s.balance + amt }",
-            "  else",
-            "    none",
-        ])
-        bal_prop = "s'.balance = s.balance + amt ∧ s'.balance ≤ U64_MAX"
-        bal_proof = ["    exact ⟨rfl, hcond.2.2.2.2.2⟩"]
-        prog_sig = "(s : AccountState) (amt : Nat) (hown : s.owned = true) (hk : s.kind = " + str(expected_kind) + ") (hpos : 0 < amt) (hov : s.balance + amt ≤ U64_MAX)"
-        prog_rhs = "{ s with balance := s.balance + amt }"
-        prog_simp = f"{fn}_step, hown, hk, hpos, hov"
-    else:
-        lines.extend([
-            f"  if s.owned = true ∧ s.kind = {expected_kind} ∧ signed = true ∧ caller = s.authority ∧",
-            "     amt ≤ U64_MAX then",
-            "    some { s with balance := amt }",
-            "  else",
-            "    none",
-        ])
-        bal_prop = "s'.balance = amt ∧ s'.balance ≤ U64_MAX"
-        bal_proof = ["    exact ⟨rfl, hcond.2.2.2.2⟩"]
-        prog_sig = "(s : AccountState) (amt : Nat) (hown : s.owned = true) (hk : s.kind = " + str(expected_kind) + ") (hov : amt ≤ U64_MAX)"
-        prog_rhs = "{ s with balance := amt }"
-        prog_simp = f"{fn}_step, hown, hk, hov"
+        thms.append(
+            _thm(
+                ns,
+                f"{fn}_owned_auth_and_kind",
+                "proved",
+                "Enforces " + ", ".join(guard_names[lbl] for lbl in sec_labels),
+            )
+        )
 
     lines.extend([
-        "",
-        f"theorem {fn}_owned_auth_and_kind (s s' : AccountState) (caller amt : Nat) (signed : Bool)",
-        f"    (h : {fn}_step s caller signed amt = some s') :",
-        f"    s.owned = true ∧ s.kind = {expected_kind} ∧ signed = true ∧ caller = s.authority := by",
-        f"  unfold {fn}_step at h",
-        "  split at h",
-        "  · rename_i hcond",
-        "    exact ⟨hcond.1, hcond.2.1, hcond.2.2.1, hcond.2.2.2.1⟩",
-        "  · cases h",
-        "",
         f"theorem {fn}_balance_safe_update (s s' : AccountState) (caller amt : Nat) (signed : Bool)",
         f"    (h : {fn}_step s caller signed amt = some s') :",
         f"    {bal_prop} := by",
@@ -1427,20 +1940,22 @@ def _emit_owned_state_transition_proof(ns: str, fn: str, spec: Dict[str, Any]) -
         *bal_proof,
         "  · cases h",
         "",
-        f"theorem {fn}_eligible_progress {prog_sig} :",
-        f"    {fn}_step s s.authority true amt = some {prog_rhs} := by",
-        f"  simp [{prog_simp}]",
+        f"theorem {fn}_eligible_progress {' '.join(prog_hyps)} :",
+        f"    {fn}_step s s.authority true amt = some {next_expr} := by",
+        f"  simp [{', '.join(prog_simps)}]",
         "",
-        f"#print axioms {fn}_owned_auth_and_kind",
+    ])
+    if sec_labels:
+        lines.append(f"#print axioms {fn}_owned_auth_and_kind")
+    lines.extend([
         f"#print axioms {fn}_balance_safe_update",
         f"#print axioms {fn}_eligible_progress",
         f"end {ns}",
     ])
-    thms = [
-        _thm(ns, f"{fn}_owned_auth_and_kind", "proved", f"Program ownership, discriminant kind={expected_kind}, signer, and authority binding enforced"),
+    thms.extend([
         _thm(ns, f"{fn}_balance_safe_update", "proved", "State balance transition satisfies exact postcondition with no u64 underflow/overflow"),
-        _thm(ns, f"{fn}_eligible_progress", "proved", "Non-vacuous progress: authorized owned state update succeeds"),
-    ]
+        _thm(ns, f"{fn}_eligible_progress", "proved", "Non-vacuous progress: eligible state update succeeds"),
+    ])
     return "\n".join(lines), thms
 
 
@@ -1448,7 +1963,31 @@ def _emit_owned_state_transition_proof(ns: str, fn: str, spec: Dict[str, Any]) -
 # Lean 4 Vulnerability Counterexample Emitters (COUNTEREXAMPLE_PROVED, 0 sorryAx)
 # ---------------------------------------------------------------------------
 
-def _emit_rb001_counterexample(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+def _emit_rb001_counterexample(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+    missing_owned = bool(spec.get("missing_owned", True))
+    missing_auth = bool(spec.get("missing_auth", True))
+    if not missing_owned and not missing_auth:
+        missing_auth = True
+
+    if missing_owned and missing_auth:
+        vuln_sig = f"def {fn}_vuln (s : AccountState) (_caller _programId : Nat) (_signed : Bool) (amt : Nat) : Option AccountState :="
+        vuln_cond = "0 < amt ∧ amt ≤ s.balance"
+        ce_prop = f"      s.owner ≠ programId ∧ caller ≠ s.authority ∧ {fn}_vuln s caller programId signed amt = some s' := by"
+        ce_witness = "  refine ⟨⟨999, 1, 100⟩, 2, 1, 50, true, ⟨999, 1, 50⟩, by decide, by decide, rfl⟩"
+        ce_summary = "Counterexample proved (RB-001): foreign-owned account (owner=999 != programId=1) and unauthorized caller=2 mutate state"
+    elif missing_owned:
+        vuln_sig = f"def {fn}_vuln (s : AccountState) (caller _programId : Nat) (signed : Bool) (amt : Nat) : Option AccountState :="
+        vuln_cond = "signed = true ∧ caller = s.authority ∧ 0 < amt ∧ amt ≤ s.balance"
+        ce_prop = f"      s.owner ≠ programId ∧ caller = s.authority ∧ signed = true ∧ {fn}_vuln s caller programId signed amt = some s' := by"
+        ce_witness = "  refine ⟨⟨999, 1, 100⟩, 1, 1, 50, true, ⟨999, 1, 50⟩, by decide, rfl, rfl, rfl⟩"
+        ce_summary = "Counterexample proved (RB-001): missing `owned` allows foreign-owned account (owner=999 != programId=1) even with matching authority"
+    else:
+        vuln_sig = f"def {fn}_vuln (s : AccountState) (_caller programId : Nat) (_signed : Bool) (amt : Nat) : Option AccountState :="
+        vuln_cond = "s.owner = programId ∧ 0 < amt ∧ amt ≤ s.balance"
+        ce_prop = f"      s.owner = programId ∧ (caller ≠ s.authority ∨ signed = false) ∧ {fn}_vuln s caller programId signed amt = some s' := by"
+        ce_witness = "  refine ⟨⟨1, 1, 100⟩, 2, 1, 50, false, ⟨1, 1, 50⟩, rfl, by decide, rfl⟩"
+        ce_summary = "Counterexample proved (RB-001): missing signer/authority binding allows unauthorized caller=2 to mutate program-owned state"
+
     lines = [
         f"namespace {ns}",
         "structure AccountState where",
@@ -1457,8 +1996,8 @@ def _emit_rb001_counterexample(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple
         "  balance : Nat",
         "  deriving DecidableEq",
         "",
-        f"def {fn}_vuln (s : AccountState) (_caller _programId : Nat) (_signed : Bool) (amt : Nat) : Option AccountState :=",
-        "  if 0 < amt ∧ amt ≤ s.balance then",
+        vuln_sig,
+        f"  if {vuln_cond} then",
         "    some { s with balance := s.balance - amt }",
         "  else",
         "    none",
@@ -1471,8 +2010,8 @@ def _emit_rb001_counterexample(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple
         "",
         f"theorem {fn}_rb001_owner_spoof_counterexample :",
         "    ∃ s : AccountState, ∃ caller programId amt : Nat, ∃ signed : Bool, ∃ s' : AccountState,",
-        f"      s.owner ≠ programId ∧ caller ≠ s.authority ∧ {fn}_vuln s caller programId signed amt = some s' := by",
-        "  refine ⟨⟨999, 1, 100⟩, 2, 1, 50, true, ⟨999, 1, 50⟩, by decide, by decide, rfl⟩",
+        ce_prop,
+        ce_witness,
         "",
         f"theorem {fn}_rb001_guarded_enforces_owner_and_auth (s s' : AccountState) (caller programId amt : Nat) (signed : Bool)",
         f"    (h : {fn}_guarded s caller programId signed amt = some s') :",
@@ -1488,7 +2027,7 @@ def _emit_rb001_counterexample(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple
         f"end {ns}",
     ]
     thms = [
-        _thm(ns, f"{fn}_rb001_owner_spoof_counterexample", "disproved_in_model", "Counterexample proved (RB-001): foreign-owned account (owner=999 != programId=1) and unauthorized caller=2 mutate state"),
+        _thm(ns, f"{fn}_rb001_owner_spoof_counterexample", "disproved_in_model", ce_summary),
         _thm(ns, f"{fn}_rb001_guarded_enforces_owner_and_auth", "proved", "Remediation verified: adding `owned` + signer + authority binding blocks spoofing"),
     ]
     return "\n".join(lines), thms
@@ -1632,7 +2171,63 @@ def _emit_rb004_counterexample(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple
     return "\n".join(lines), thms
 
 
-def _emit_rb005_counterexample(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+def _emit_rb005_counterexample(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
+    t22_op = str(spec.get("t22_op") or "transfer_checked").strip()
+    if t22_op in {"burn_checked", "mint_to_checked", "transfer_fee_checked"}:
+        lines = [
+            f"namespace {ns}",
+            "structure T22ExtState where",
+            "  permanentDelegateExt : Bool",
+            "  transferHookExt : Bool",
+            "  cpiGuardExt : Bool",
+            "  amount : Nat",
+            "  deriving DecidableEq",
+            "",
+            f"def {fn}_t22_ext_vuln (s : T22ExtState) : Option Nat :=",
+            "  if 0 < s.amount then some s.amount else none",
+            "",
+            f"def {fn}_t22_ext_guarded (s : T22ExtState) : Option Nat :=",
+            "  if s.permanentDelegateExt = false ∧ s.transferHookExt = false ∧ s.cpiGuardExt = false ∧ 0 < s.amount then",
+            "    some s.amount",
+            "  else",
+            "    none",
+            "",
+            f"theorem {fn}_rb005_t22_unguarded_extension_counterexample :",
+            "    ∃ s : T22ExtState, ∃ out : Nat,",
+            "      (s.permanentDelegateExt = true ∨ s.transferHookExt = true ∨ s.cpiGuardExt = true) ∧",
+            f"      {fn}_t22_ext_vuln s = some out := by",
+            "  refine ⟨⟨true, true, false, 1000⟩, 1000, by decide, rfl⟩",
+            "",
+            f"theorem {fn}_rb005_guarded_rejects_dangerous_extensions (s : T22ExtState) (out : Nat)",
+            f"    (h : {fn}_t22_ext_guarded s = some out) :",
+            "    s.permanentDelegateExt = false ∧ s.transferHookExt = false ∧ s.cpiGuardExt = false ∧ 0 < out := by",
+            f"  unfold {fn}_t22_ext_guarded at h",
+            "  split at h",
+            "  · rename_i hcond",
+            "    cases h",
+            "    exact ⟨hcond.1, hcond.2.1, hcond.2.2.1, hcond.2.2.2⟩",
+            "  · cases h",
+            "",
+            f"#print axioms {fn}_rb005_t22_unguarded_extension_counterexample",
+            f"#print axioms {fn}_rb005_guarded_rejects_dangerous_extensions",
+            f"end {ns}",
+        ]
+        thms = [
+            _thm(
+                ns,
+                f"{fn}_rb005_t22_unguarded_extension_counterexample",
+                "disproved_in_model",
+                f"Counterexample proved (RB-005): unguarded Token-2022 `{t22_op}` accepts mint/account with active PermanentDelegate/TransferHook/CpiGuard extension",
+            ),
+            _thm(
+                ns,
+                f"{fn}_rb005_guarded_rejects_dangerous_extensions",
+                "proved",
+                f"Remediation verified: explicit `has_extension(mint, ...)` guards reject unexpected Token-2022 extensions during `{t22_op}`",
+            ),
+        ]
+        return "\n".join(lines), thms
+
     lines = [
         f"namespace {ns}",
         f"def {fn}_netReceived (gross feeBps : Nat) : Nat :=",
@@ -1677,7 +2272,7 @@ def _emit_rb005_counterexample(ns: str, fn: str, _spec: Dict[str, Any]) -> Tuple
 
 
 def _emit_rb006_counterexample(ns: str, fn: str, spec: Dict[str, Any]) -> Tuple[str, List[Dict[str, str]]]:
-    max_age = int(spec.get("max_age", 20))
+    max_age = _nonneg_int(spec, "max_age", 20)
     lines = [
         f"namespace {ns}",
         f"def I64_MAX : Nat := {_I64_MAX}",

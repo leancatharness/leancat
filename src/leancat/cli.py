@@ -1040,6 +1040,13 @@ def _looks_like_direct_target(raw_line: str) -> bool:
     stripped = raw_line.strip()
     if not stripped or stripped == "/":
         return False
+    if is_github_url(stripped):
+        return True
+    try:
+        if Path(stripped).expanduser().exists():
+            return True
+    except OSError:
+        pass
     try:
         tokens = shlex.split(stripped)
     except ValueError:
@@ -1052,8 +1059,6 @@ def _looks_like_direct_target(raw_line: str) -> bool:
         if all(Path(tok).expanduser().exists() for tok in tokens):
             return True
     except OSError:
-        return False
-    if stripped.startswith("/"):
         return False
     return False
 
@@ -1095,6 +1100,7 @@ def console(
         "d": "evidence",
         "a": "approve",
         "l": "prove",
+        "verify": "prove",
         "n": "review",
         "j": "json",
         "r": "findings",
@@ -1105,7 +1111,17 @@ def console(
 
     def open_solana_target(target_arg: str, *, split_args: bool = True) -> None:
         nonlocal mode, workspace, audit_report, fv_proposal, fv_approval, fv_result
-        raw_tokens = shlex.split(target_arg) if split_args else [target_arg]
+        stripped_arg = target_arg.strip()
+        if not split_args:
+            raw_tokens = [target_arg]
+        else:
+            direct_exists = False
+            if stripped_arg and not is_github_url(stripped_arg):
+                try:
+                    direct_exists = Path(stripped_arg).expanduser().exists()
+                except OSError:
+                    direct_exists = False
+            raw_tokens = [stripped_arg] if direct_exists else shlex.split(target_arg)
         tokens = [str(Path(t).expanduser()) if not is_github_url(t) else t for t in raw_tokens]
         new_ws = ingest_target(tokens)
         try:
@@ -2069,7 +2085,7 @@ def _run_audit_command(args: argparse.Namespace) -> int:
                 )
             view.write()
             view.para("WHAT TO DO NEXT", "blue", 2)
-            target_str = " ".join(args.targets)
+            target_str = " ".join(shlex.quote(str(t)) for t in args.targets)
             if args.out_dir is not None and proposal.get("candidates"):
                 view.para(
                     f"1. Review {args.out_dir}/REPORT.md and approve the Lean 4 plan:",
@@ -2077,15 +2093,16 @@ def _run_audit_command(args: argparse.Namespace) -> int:
                     2,
                 )
                 view.para(
-                    f"./leancat approve-fv {args.out_dir}/proposal.json {target_str} "
-                    f"--digest {proposal['proposal_sha256']} --out {args.out_dir}/approval.json",
+                    f"./leancat approve-fv {shlex.quote(str(args.out_dir / 'proposal.json'))} {target_str} "
+                    f"--digest {proposal['proposal_sha256']} --out {shlex.quote(str(args.out_dir / 'approval.json'))}",
                     "gray",
                     4,
                 )
                 view.para("2. Run Lean 4 verification:", "white", 2)
                 view.para(
-                    f"./leancat verify {args.out_dir}/proposal.json {args.out_dir}/approval.json "
-                    f"{target_str} --lean-out {args.out_dir}/Model.lean",
+                    f"./leancat verify {shlex.quote(str(args.out_dir / 'proposal.json'))} "
+                    f"{shlex.quote(str(args.out_dir / 'approval.json'))} "
+                    f"{target_str} --lean-out {shlex.quote(str(args.out_dir / 'Model.lean'))}",
                     "gray",
                     4,
                 )
@@ -2096,7 +2113,7 @@ def _run_audit_command(args: argparse.Namespace) -> int:
                     2,
                 )
                 view.para(
-                    f"Save full dossier: ./leancat audit {target_str} --out-dir .leancat/{ws.name}",
+                    f"Save full dossier: ./leancat audit {target_str} --out-dir {shlex.quote(f'.leancat/{ws.name}')}",
                     "gray",
                     2,
                 )

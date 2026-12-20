@@ -29,6 +29,8 @@ from typing import Any, Dict, List
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from leancat.analyze.lean_detectors import run_lean_detectors  # noqa: E402
+from leancat.analyze.lean_parser import parse_lean_ir  # noqa: E402
 from leancat.analyze.rootbit_detectors import (  # noqa: E402
     ROOTBIT_RULE_TAXONOMY,
     run_rootbit_detectors,
@@ -38,7 +40,8 @@ from leancat.analyze.rootbit_parser import (  # noqa: E402
     parse_rootbit_ir,
 )
 from leancat.audit import run_security_audit  # noqa: E402
-from leancat.html_report import render_html_report  # noqa: E402
+from leancat.ci import render_pr_comment  # noqa: E402
+from leancat.html_report import _e as html_escape_clean, render_html_report  # noqa: E402
 from leancat.ingest import ingest_target  # noqa: E402
 from leancat.knowledge.retriever import search_exploits  # noqa: E402
 from leancat.knowledge.rootbit_exploits import (  # noqa: E402
@@ -772,6 +775,467 @@ class TestRootbitCliReportsCiConsoleDoctorMcp(unittest.TestCase):
             self.assertIn("RB-001", md)
             self.assertIn("RB-003", md)
             self.assertEqual(sarif["version"], "2.1.0")
+
+
+class TestRootbitStressRegressions(unittest.TestCase):
+    """5. Targeted P0/P1/P2 regression tests from adversarial stress campaign."""
+
+    def test_p0_lean4_raw_string_interpolated_string_and_linter_option_blocked(self):
+        # P0 repro 1: Lean 4 raw string literal `r#"hello " world"#` must NOT desync masking
+        raw_str_bypass = (
+            'def trick : String := r#"hello " world"#\n'
+            'unsafe def evilImpl (_ : Nat) : Nat := 999\n'
+            '@[implemented_by evilImpl]\n'
+            'def innocent (x : Nat) : Nat := x\n'
+            'theorem innocent_id (x : Nat) : innocent x = x := rfl\n'
+            '-- "\n'
+            '#print axioms innocent_id\n'
+        )
+        with self.assertRaises(ValueError):
+            audit_lean_source_safety(raw_str_bypass)
+        lean_ir = parse_lean_ir({"src/Trick.lean": raw_str_bypass})
+        lean_sum = lean_ir.summary_dict()
+        self.assertGreaterEqual(lean_sum["unsafe_count"], 1)
+        self.assertGreaterEqual(lean_sum["implemented_by_count"], 1)
+        lean_findings = run_lean_detectors(lean_ir)
+        self.assertGreaterEqual(len(lean_findings), 1, f"Expected Lean detector findings: {lean_findings}")
+
+        # P0 repro 2: Lean 4 interpolated string `s!"{(sorry : Nat)}"` must NOT hide sorry
+        interp_bypass = (
+            'def sneak : String := s!"{(sorry : Nat)}"\n'
+            'theorem ok : True := trivial\n'
+        )
+        with self.assertRaises(ValueError):
+            audit_lean_source_safety(interp_bypass)
+        interp_ir = parse_lean_ir({"src/Sneak.lean": interp_bypass})
+        self.assertGreaterEqual(interp_ir.summary_dict()["sorry_count"], 1)
+        interp_findings = run_lean_detectors(interp_ir)
+        self.assertTrue(
+            any(f.rule_id == "LEAN-001" for f in interp_findings),
+            f"Expected LEAN-001 on interpolated sorry, got {interp_findings}",
+        )
+
+        # P0 repro 3: `set_option linter.*` and `set_option warningAsError false` rejected
+        for bad_opt in [
+            "set_option linter.unusedVariables false\ntheorem t : True := trivial\n",
+            "set_option warningAsError false\ntheorem t : True := trivial\n",
+        ]:
+            with self.assertRaises(ValueError, msg=f"Safety audit missed option: {bad_opt}"):
+                audit_lean_source_safety(bad_opt)
+
+    def test_p1_invalid_ranges_negative_model_spec_and_zero_max_age_no_lean_crash(self):
+        # 1. Reversed range bounds (`type Bad = u64 100..10`) must NOT crash Lean 4
+        rev_src = (
+            "program rev_range\n"
+            "type Bad = u64 100..10\n"
+            "input req:u64\n"
+            "account cfg mut owned val:Bad\n"
+            "let v:Bad = Bad(req)\n"
+            "cfg.val = v\n"
+            "accept\n"
+        )
+        # 2. Out-of-bounds u8 range (`type BadU8 = u8 0..999`) must NOT crash Lean 4
+        u8_src = (
+            "program bad_u8_range\n"
+            "type BadU8 = u8 0..999\n"
+            "input req:u64\n"
+            "account cfg mut owned val:BadU8\n"
+            "let v:BadU8 = BadU8(req)\n"
+            "cfg.val = v\n"
+            "accept\n"
+        )
+        for label, src in [("reversed", rev_src), ("u8_oob", u8_src)]:
+            with self.subTest(range_case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    p = Path(td) / "src/main.root"
+                    p.parent.mkdir(parents=True)
+                    p.write_text(src, encoding="utf-8")
+                    ws = ingest_target([str(td)])
+                    rep, ir = run_security_audit(ws, allow_model_input=False)
+                    prop = build_fv_proposal(rep, ir)
+                    self.assertGreaterEqual(len(prop["candidates"]), 1)
+                    appr = make_fv_approval(prop)
+                    res = verify_proposal(prop, appr, ws.file_hashes)
+                    self.assertEqual(res["verdict"], "COUNTEREXAMPLE_PROVED", res)
+                    _assert_zero_sorry_and_allowed_axioms(self, res)
+
+        # 3. Negative model_spec integers must be cleanly rejected (never crash Lean with `-5 : Nat`)
+        for template, spec in [
+            ("rb_range_type_bounds", {"profile": "range_type", "low": -5, "high": 100, "base_type": "u64"}),
+            ("rb_oracle_staleness_guard", {"profile": "oracle_settlement", "max_age": -10}),
+            ("rb_state_kind_guard", {"profile": "owned_state_transition", "expected_kind": -1}),
+        ]:
+            with self.subTest(neg_template=template):
+                cand = {
+                    "id": "RB-NEG-1",
+                    "template": template,
+                    "title": "Negative spec test",
+                    "target_symbol": "neg_test",
+                    "model_spec": spec,
+                }
+                with self.assertRaises(ValueError):
+                    synthesize_rootbit_lean_model(cand, index=1)
+
+        # 4. max_age == 0 must be preserved (<= 0, NOT silently replaced with 20) and verify in Lean 4
+        fixed_oracle_src = (ROOTBIT_EVALS / "rb-oracle-stale-fixed/src/main.root").read_text(encoding="utf-8")
+        zero_age_src = fixed_oracle_src.replace(
+            "require time.unix_timestamp - feed.updated <= 20",
+            "require time.unix_timestamp - feed.updated <= 0",
+        )
+        self.assertIn("<= 0", zero_age_src)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "src/main.root"
+            p.parent.mkdir(parents=True)
+            p.write_text(zero_age_src, encoding="utf-8")
+            ws = ingest_target([str(td)])
+            rep, ir = run_security_audit(ws, allow_model_input=False)
+            prop = build_fv_proposal(rep, ir)
+            self.assertGreaterEqual(len(prop["candidates"]), 1)
+            oracle_cands = [
+                c for c in prop["candidates"]
+                if (c.get("model_spec") or {}).get("profile") == "oracle_settlement"
+            ]
+            self.assertGreaterEqual(len(oracle_cands), 1, prop["candidates"])
+            self.assertEqual(oracle_cands[0]["model_spec"]["max_age"], 0)
+            lean_src, _, _ = synthesize_rootbit_lean_model(oracle_cands[0], index=1)
+            self.assertIn("≤ 0", lean_src)
+            self.assertNotIn("≤ 20", lean_src)
+            appr = make_fv_approval(prop)
+            res = verify_proposal(prop, appr, ws.file_hashes)
+            self.assertEqual(res["verdict"], "VERIFIED_NO_SORRY", res)
+            _assert_zero_sorry_and_allowed_axioms(self, res)
+
+    @unittest.skipUnless(REAL_CORPUS_DIR.is_dir(), "/tmp/rootbit-inspect not available")
+    def test_p1_corpus_profile_classification_and_lean4_verification(self):
+        cases = [
+            ("examples/v09/fee.root", "balance_transfer", "VERIFIED_NO_SORRY"),
+            ("protocols/swap.root", "swap_amm", "VERIFIED_NO_SORRY"),
+            ("protocols/stake.root", "two_leg_pool", "VERIFIED_NO_SORRY"),
+            ("protocols/fill.root", "two_leg_pool", "VERIFIED_NO_SORRY"),
+            ("examples/vault.root", "pda_vault", "VERIFIED_NO_SORRY"),
+        ]
+        for rel, expected_profile, expected_verdict in cases:
+            with self.subTest(corpus_file=rel):
+                ws = ingest_target([str(REAL_CORPUS_DIR / rel)])
+                rep, ir = run_security_audit(ws, allow_model_input=False)
+                prop = build_fv_proposal(rep, ir)
+                self.assertGreaterEqual(len(prop["candidates"]), 1)
+                profiles = {
+                    (c.get("model_spec") or {}).get("profile")
+                    for c in prop["candidates"]
+                }
+                self.assertIn(expected_profile, profiles, f"{rel}: expected profile {expected_profile}, got {profiles}")
+                if rel == "examples/v09/fee.root":
+                    fee_cand = next(
+                        c for c in prop["candidates"]
+                        if (c.get("model_spec") or {}).get("profile") == "balance_transfer"
+                    )
+                    self.assertEqual(fee_cand["model_spec"].get("t22_fee_mode"), "fee_enabled")
+                    self.assertTrue(fee_cand["model_spec"].get("requires_t22_fee"))
+                    lean_src, _, _ = synthesize_rootbit_lean_model(fee_cand, index=1)
+                    self.assertIn("s.feeExt = true", lean_src)
+                    self.assertNotIn("s.feeExt = false", lean_src)
+                appr = make_fv_approval(prop)
+                res = verify_proposal(prop, appr, ws.file_hashes)
+                self.assertEqual(res["verdict"], expected_verdict, res)
+                _assert_zero_sorry_and_allowed_axioms(self, res)
+
+    def test_p1_p2_parser_and_detector_stress_regressions(self):
+        # 1. Surrogate UTF-8 vendor file must NOT raise UnicodeEncodeError
+        surrogate_vendor = "fn helper(x) = x  # bad byte \udcff\n"
+        simple_main = (
+            "use helper\n"
+            "program surv\n"
+            "input n:u64\n"
+            "account user signer\n"
+            "account state mut owned authority:pubkey val:u64\n"
+            "ensures signed(user) == 1\n"
+            "require state.authority == user.key\n"
+            "require n > 0\n"
+            "state.val = state.val + n\n"
+            "accept\n"
+        )
+        ir_surr = parse_rootbit_ir(
+            {"src/main.root": simple_main, "vendor/helper.root": surrogate_vendor},
+            {"Rootbit.lock": json.dumps({"helper": "0" * 64})},
+        )
+        findings_surr = run_rootbit_detectors(
+            ir_surr,
+            {"src/main.root": simple_main, "vendor/helper.root": surrogate_vendor},
+            {"Rootbit.lock": json.dumps({"helper": "0" * 64})},
+        )
+        self.assertIsInstance(findings_surr, list)
+
+        # 2. 2000-deep Rootbit.lock JSON must NOT raise RecursionError (emits RB-008)
+        deep_json = '{"a":' * 2000 + "1" + "}" * 2000
+        ir_deep = parse_rootbit_ir({"src/main.root": simple_main}, {"Rootbit.lock": deep_json})
+        findings_deep = run_rootbit_detectors(ir_deep, {"src/main.root": simple_main}, {"Rootbit.lock": deep_json})
+        self.assertTrue(any(f.rule_id == "RB-008" for f in findings_deep), findings_deep)
+
+        # 3. `../` lockfile key must trigger RB-008
+        bad_lock = json.dumps({"../src/main": "a" * 64, "../../etc/passwd": "b" * 64})
+        ir_trav = parse_rootbit_ir({"src/main.root": simple_main}, {"Rootbit.lock": bad_lock})
+        findings_trav = run_rootbit_detectors(ir_trav, {"src/main.root": simple_main}, {"Rootbit.lock": bad_lock})
+        self.assertTrue(any(f.rule_id == "RB-008" for f in findings_trav), findings_trav)
+
+        # 4. Outer parens `require (a == b)` -> 0 FPs across RB-001/003/004/005
+        parens_src = (
+            "program parens_ok\n"
+            "input amount:u64\n"
+            "account user signer\n"
+            "account state mut owned authority:pubkey balance:u64\n"
+            "account vault token2022 mut\n"
+            "account dst token2022 mut\n"
+            "account mint mint2022\n"
+            "account recipient mut\n"
+            "callee token22 \"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb\"\n"
+            "pda state = [\"vault\", mint.key]\n"
+            "ensures signed(user) == 1\n"
+            "require (state.authority == user.key)\n"
+            "require (recipient.key == state.authority)\n"
+            "require (vault.authority == state.key)\n"
+            "require (has_extension(mint, TransferFeeConfig) == 0)\n"
+            "require (has_extension(mint, TransferHook) == 0)\n"
+            "require (has_extension(mint, PermanentDelegate) == 0)\n"
+            "require (amount > 0)\n"
+            "require (state.balance >= amount)\n"
+            "state.balance = state.balance - amount\n"
+            "transfer_checked(token22, vault, mint, dst, sign(state), amount, 6)\n"
+            "close(state, recipient)\n"
+            "accept\n"
+        )
+        ir_par = parse_rootbit_ir({"src/main.root": parens_src})
+        findings_par = run_rootbit_detectors(ir_par, {"src/main.root": parens_src})
+        self.assertEqual(findings_par, [], f"Unexpected FPs on parenthesized requires: {findings_par}")
+
+        # 5. RB-006: bogus `>= 0` staleness MUST be caught
+        bogus_stale_src = (
+            "program bogus_stale\n"
+            "input amount:u64\n"
+            "account user signer\n"
+            "account state mut owned authority:pubkey val:u64\n"
+            "account feed price:u64 updated:u64\n"
+            "account time clockvar\n"
+            "ensures signed(user) == 1\n"
+            "require state.authority == user.key\n"
+            "require feed.price > 0\n"
+            "require time.unix_timestamp - feed.updated >= 0\n"
+            "require amount > 0\n"
+            "state.val = amount * feed.price\n"
+            "accept\n"
+        )
+        ir_bs = parse_rootbit_ir({"src/main.root": bogus_stale_src})
+        findings_bs = run_rootbit_detectors(ir_bs, {"src/main.root": bogus_stale_src})
+        self.assertTrue(any(f.rule_id == "RB-006" for f in findings_bs), f"Missed bogus >= 0 staleness: {findings_bs}")
+
+        # 6. RB-006: owned orderbook account with `price:u64` MUST NOT be an FP
+        orderbook_src = (
+            "program orderbook_ok\n"
+            "input lots:u64\n"
+            "account user signer\n"
+            "account order mut owned authority:pubkey price:u64 lots:u64\n"
+            "ensures signed(user) == 1\n"
+            "require order.authority == user.key\n"
+            "require lots > 0\n"
+            "require order.price > 0\n"
+            "order.lots = order.lots + lots\n"
+            "accept\n"
+        )
+        ir_ob = parse_rootbit_ir({"src/main.root": orderbook_src})
+        findings_ob = run_rootbit_detectors(ir_ob, {"src/main.root": orderbook_src})
+        self.assertFalse(any(f.rule_id == "RB-006" for f in findings_ob), f"FP RB-006 on owned orderbook: {findings_ob}")
+
+        # 7. RB-007: transitive positive guard & ceiling division -> 0 FPs
+        math_ok_src = (
+            "program math_ok\n"
+            "input a:u64\n"
+            "input min_out:u64\n"
+            "account user signer\n"
+            "account state mut owned authority:pubkey total:u64\n"
+            "ensures signed(user) == 1\n"
+            "require state.authority == user.key\n"
+            "require a > 0\n"
+            "require min_out > 0\n"
+            "let out = a / 100\n"
+            "require out >= min_out\n"
+            "let ceil_fee = (a + 99) / 100\n"
+            "state.total = state.total + out + ceil_fee\n"
+            "accept\n"
+        )
+        ir_m = parse_rootbit_ir({"src/main.root": math_ok_src})
+        findings_m = run_rootbit_detectors(ir_m, {"src/main.root": math_ok_src})
+        rb007_div = [f for f in findings_m if f.rule_id == "RB-007" and "truncate" in f.title.lower()]
+        self.assertEqual(rb007_div, [], f"Unexpected RB-007 div FP on transitive/ceiling math: {rb007_div}")
+
+        # 8. RB-007: error code > 2^31 - 1 must say out of valid range (NOT `< 16`)
+        big_err_src = (
+            "program big_err\n"
+            "input n:u64\n"
+            "account user signer\n"
+            "account state mut owned authority:pubkey val:u64\n"
+            "ensures signed(user) == 1\n"
+            "require state.authority == user.key else 2147483648\n"
+            "require n > 0\n"
+            "state.val = state.val + n\n"
+            "accept\n"
+        )
+        ir_be = parse_rootbit_ir({"src/main.root": big_err_src})
+        findings_be = run_rootbit_detectors(ir_be, {"src/main.root": big_err_src})
+        err_findings = [f for f in findings_be if f.rule_id == "RB-007" and "2147483648" in f.title]
+        self.assertEqual(len(err_findings), 1, findings_be)
+        self.assertIn("16..2147483647", err_findings[0].title)
+        self.assertNotIn("(< 16)", err_findings[0].title)
+
+    def test_p1_p2_ingest_spaces_mcp_bounds_console_verify_html_strip_and_polyglot_ci(self):
+        vuln_close_src = (ROOTBIT_EVALS / "rb-close-drain-vuln/src/main.root").read_text(encoding="utf-8")
+
+        # 1. Ingestion: spaces in subdir and filename (`sub dir/main.root`, `my vuln.root`) audited cleanly
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            sub_file = tdp / "sub dir" / "main.root"
+            sub_file.parent.mkdir(parents=True)
+            sub_file.write_text(vuln_close_src, encoding="utf-8")
+            ws_dir = ingest_target([str(tdp)])
+            self.assertIn("sub dir/main.root", ws_dir.rootbit_files)
+            rep_dir, _ = run_security_audit(ws_dir, allow_model_input=False)
+            self.assertIn("RB-003", {f["rule_id"] for f in rep_dir["findings"]})
+
+            single_file = tdp / "my vuln.root"
+            single_file.write_text(vuln_close_src, encoding="utf-8")
+            ws_single = ingest_target([str(single_file)])
+            self.assertIn("my vuln.root", ws_single.rootbit_files)
+            rep_single, _ = run_security_audit(ws_single, allow_model_input=False)
+            self.assertIn("RB-003", {f["rule_id"] for f in rep_single["findings"]})
+
+        # 2. MCP: leancat_audit bounds formal_verification.candidates & resources/read EXP-RB-003 succeeds
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            big = tdp / "many_root"
+            big.mkdir()
+            for i in range(30):
+                (big / f"prog_{i:02d}.root").write_text(
+                    vuln_close_src.replace("program ", f"program p{i}_", 1),
+                    encoding="utf-8",
+                )
+            srv = MCPServer(root=tdp)
+            resp_audit = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "leancat_audit", "arguments": {"path": "many_root", "max_findings": 5}},
+            })
+            self.assertFalse(resp_audit["result"].get("isError", False), resp_audit)
+            audit_payload = json.loads(resp_audit["result"]["content"][0]["text"])
+            fv = audit_payload["formal_verification"]
+            self.assertLessEqual(len(fv["candidates"]), 5)
+            self.assertGreaterEqual(fv["total_candidates"], 30)
+            self.assertTrue(fv["candidates_truncated"])
+
+            resp_res = srv.handle_message({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": {"uri": "leancat://exploits/EXP-RB-003"},
+            })
+            self.assertNotIn("error", resp_res, resp_res)
+            contents = resp_res["result"]["contents"]
+            self.assertEqual(len(contents), 1)
+            self.assertIn("EXP-RB-003", contents[0]["text"])
+
+        # 3. Console PTY: `/verify` alias works identically to `/prove`
+        with tempfile.TemporaryDirectory() as td:
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+            env = {
+                **os.environ,
+                "TERM": "xterm-256color",
+                "NO_COLOR": "1",
+                "LEANCAT_CONFIG": str(Path(td) / "missing.json"),
+            }
+            for k in (
+                "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+                "GOOGLE_API_KEY", "VENICE_API_KEY", "NOUS_API_KEY",
+                "OPENROUTER_API_KEY", "OLLAMA_BASE_URL",
+            ):
+                env.pop(k, None)
+            proc = subprocess.Popen(
+                [sys.executable, str(CLI_SCRIPT), "console", "--open", str(ROOTBIT_EVALS / "rb-close-drain-fixed")],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                cwd=str(ROOT),
+            )
+            os.close(slave)
+
+            def read_until(marker: bytes, timeout: float = 20.0) -> bytes:
+                buf = b""
+                deadline = time.monotonic() + timeout
+                while marker not in buf and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.2)[0]:
+                        try:
+                            chunk = os.read(master, 65536)
+                        except OSError as exc:
+                            if exc.errno == errno.EIO:
+                                break
+                            raise
+                        if not chunk:
+                            break
+                        buf += chunk
+                if marker not in buf:
+                    raise AssertionError(f"Expected {marker!r} in PTY output:\n{buf.decode(errors='replace')}")
+                return buf
+
+            try:
+                read_until("› ".encode())
+                os.write(master, b"/propose\n")
+                read_until("› ".encode())
+                os.write(master, b"/approve\n")
+                read_until(b"APPROVE")
+                os.write(master, b"APPROVE\n")
+                read_until("› ".encode())
+                os.write(master, b"/verify\n")
+                out_ver = read_until("› ".encode(), timeout=30.0).decode("utf-8", errors="replace")
+                self.assertNotIn("Command not recognized", out_ver)
+                self.assertTrue(
+                    "VERIFIED_NO_SORRY" in out_ver or "verified" in out_ver.lower(),
+                    f"Expected verification result from /verify:\n{out_ver}",
+                )
+                os.write(master, b"/quit\n")
+                self.assertEqual(proc.wait(5), 0)
+            finally:
+                os.close(master)
+                if proc.poll() is None:
+                    proc.kill()
+
+        # 4. HTML `_e()` strips ANSI \x1b, BEL \x07, and bidi \u202e
+        dirty = "\x1b[31mred\x1b[0m\x07\u202e<script>x</script>"
+        cleaned = html_escape_clean(dirty)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertNotIn("\u202e", cleaned)
+        self.assertEqual(cleaned, "red&lt;script&gt;x&lt;/script&gt;")
+
+        # 5. Polyglot CI PR comment (.rs + .lean + .root) includes Rootbit
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            (tdp / "programs/demo/src").mkdir(parents=True)
+            (tdp / "programs/demo/src/lib.rs").write_text(
+                "use anchor_lang::prelude::*;\n"
+                "#[program]\npub mod demo {\n  use super::*;\n  pub fn noop(_ctx: Context<Noop>) -> Result<()> { Ok(()) }\n}\n"
+                "#[derive(Accounts)]\npub struct Noop<'info> { pub user: Signer<'info> }\n",
+                encoding="utf-8",
+            )
+            (tdp / "proofs").mkdir(parents=True)
+            (tdp / "proofs/Spec.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+            (tdp / "rootbit/main.root").parent.mkdir(parents=True)
+            (tdp / "rootbit/main.root").write_text(vuln_close_src, encoding="utf-8")
+            ws_poly = ingest_target([str(tdp)])
+            rep_poly, ir_poly = run_security_audit(ws_poly, allow_model_input=False)
+            prop_poly = build_fv_proposal(rep_poly, ir_poly)
+            pr_md = render_pr_comment(rep_poly, prop_poly, fail_on="high", failed=True)
+            self.assertIn("Rootbit", pr_md)
+            self.assertIn("Lean 4", pr_md)
 
 
 if __name__ == "__main__":

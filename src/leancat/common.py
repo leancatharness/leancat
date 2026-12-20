@@ -54,14 +54,37 @@ def fingerprint(value: Any) -> str:
     return digest(encoded)
 
 
+_RELPATH_PART_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,126}[A-Za-z0-9._-])?")
+_BIDI_CONTROL_CHARS = frozenset({
+    "\u200e",
+    "\u200f",
+    "\u202a",
+    "\u202b",
+    "\u202c",
+    "\u202d",
+    "\u202e",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+})
+
+
 def validate_relpath(name: str) -> PurePosixPath:
+    if (
+        not isinstance(name, str)
+        or not name
+        or "\\" in name
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _BIDI_CONTROL_CHARS for ch in name)
+    ):
+        raise ValueError("select ordinary relative source paths inside the review directory")
     path = PurePosixPath(name)
     if (
         str(path) != name
         or path.is_absolute()
         or not path.parts
         or any(
-            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", part)
+            part in {".", ".."} or not _RELPATH_PART_RE.fullmatch(part)
             for part in path.parts
         )
         or any(part in SKIP_DIRS for part in path.parts)

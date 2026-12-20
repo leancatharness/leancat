@@ -676,13 +676,13 @@ def discover_solana_workspace(
             text = load_one(rel)
             if text is not None:
                 ws.cargo_manifests[rel] = text
-        elif fname in {"lakefile.toml", "lakefile.lean"} and len(posix.parts) <= 2:
+        elif fname in {"lakefile.toml", "lakefile.lean"} and len(posix.parts) <= 4:
             text = load_one(rel)
             if text is not None:
                 ws.lake_manifests[rel] = text
-        elif fname == "lean-toolchain" and len(posix.parts) <= 2:
+        elif fname == "lean-toolchain" and len(posix.parts) <= 4:
             text = load_one(rel)
-            if text is not None:
+            if text is not None and (ws.lean_toolchain is None or len(posix.parts) == 1):
                 ws.lean_toolchain = text.strip()
         elif posix.suffix == ".rs":
             if not include_tests and _is_test_only_rust_path(rel):

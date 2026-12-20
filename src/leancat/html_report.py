@@ -52,11 +52,31 @@ def resolve_framework_label(audit_report: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+_HTML_ANSI_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~])"
+)
+_HTML_CONTROL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
 def _e(value: Any) -> str:
-    """Escape untrusted text for safe insertion into HTML text and attributes."""
+    """Strip ANSI, control, and bidi characters, then escape untrusted text for safe HTML insertion."""
     if value is None:
         return ""
-    return html.escape(str(value), quote=True)
+    text = _HTML_ANSI_RE.sub("", str(value))
+    text = _HTML_CONTROL_AND_BIDI_RE.sub("", text)
+    return html.escape(text, quote=True)
+
+
+def _resolve_patch_lang_labels(languages: Sequence[Any]) -> Tuple[str, str]:
+    """Return (language_name, short_only_label) for patch-only triage copy."""
+    langs = {str(x).lower() for x in (languages or []) if str(x).strip()}
+    if "rootbit" in langs and "rust" not in langs:
+        return "Rootbit", "Rootbit-only"
+    if "rootbit" in langs and "rust" in langs:
+        return "Rust / Rootbit", "patch-only"
+    return "Rust", "Rust-only"
 
 
 def _anchor_id(prefix: str, raw: Any) -> str:
@@ -464,7 +484,7 @@ def _render_findings_section(findings: List[Dict[str, Any]], by_sev: Dict[str, A
     if not findings:
         body = (
             '<div class="empty-box empty-clean">'
-            "<strong>Zero vulnerabilities flagged</strong> by the active deterministic Solana/Anchor and Lean 4 rule set."
+            "<strong>Zero vulnerabilities flagged</strong> by the active deterministic Solana/Anchor, Rootbit, and Lean 4 rule set."
             "</div>"
         )
     else:
@@ -644,7 +664,11 @@ def _render_roadmap_section(roadmap: Dict[str, Any], sec_num: str) -> str:
                 fv_tag = (
                     '<span class="fv-badge fv-lean">LEAN 4</span>'
                     if fv_rec == "verify_in_lean"
-                    else '<span class="fv-badge fv-patch">RUST</span>'
+                    else (
+                        '<span class="fv-badge fv-patch">ROOTBIT</span>'
+                        if rule_id.upper().startswith("RB-")
+                        else '<span class="fv-badge fv-patch">RUST</span>'
+                    )
                 )
                 li_parts.append(
                     '<li class="roadmap-item">'
@@ -684,11 +708,18 @@ def _render_roadmap_section(roadmap: Dict[str, Any], sec_num: str) -> str:
     )
 
 
-def _render_fv_proposal_section(fv_proposal: Dict[str, Any], sec_num: str) -> str:
+def _render_fv_proposal_section(
+    fv_proposal: Dict[str, Any],
+    sec_num: str,
+    *,
+    languages: Sequence[Any] = (),
+) -> str:
     triage = fv_proposal.get("triage") or {}
     patch_only = triage.get("patch_only_findings") or []
     cands = fv_proposal.get("candidates") or []
     digest_short = str(fv_proposal.get("proposal_sha256", ""))[:16]
+    eff_langs = languages or ((fv_proposal.get("target") or {}).get("languages") or ())
+    patch_lang, patch_only_lbl = _resolve_patch_lang_labels(eff_langs)
 
     patch_html = ""
     if patch_only:
@@ -707,7 +738,7 @@ def _render_fv_proposal_section(fv_proposal: Dict[str, Any], sec_num: str) -> st
                 "</tr>"
             )
         patch_html = (
-            '<h3 class="subsection-title">Patch Directly in Rust (Formal Proof Overhead Not Warranted)</h3>'
+            f'<h3 class="subsection-title">Patch Directly in {_e(patch_lang)} (Formal Proof Overhead Not Warranted)</h3>'
             '<div class="table-wrap"><table class="data-table">'
             "<thead><tr><th>Finding</th><th>Severity</th><th>Title</th><th>Triage Rationale</th></tr></thead>"
             f'<tbody>{"".join(rows)}</tbody>'
@@ -757,7 +788,7 @@ def _render_fv_proposal_section(fv_proposal: Dict[str, Any], sec_num: str) -> st
         '<section id="fv-proposal" class="dossier-section">'
         '<div class="section-head">'
         f'<h2><span class="sec-num">{_e(sec_num)}</span> Proposed Lean 4 Verification Plan</h2>'
-        f'<span class="sec-meta mono">proposal { _e(digest_short) } · {int(triage.get("lean_candidate_count", len(cands)) or 0)} Proposed Lean 4 Target(s) · {int(triage.get("patch_only_count", len(patch_only)) or 0)} Rust-only</span>'
+        f'<span class="sec-meta mono">proposal { _e(digest_short) } · {int(triage.get("lean_candidate_count", len(cands)) or 0)} Proposed Lean 4 Target(s) · {int(triage.get("patch_only_count", len(patch_only)) or 0)} {_e(patch_only_lbl)}</span>'
         "</div>"
         f"{patch_html}"
         '<h3 class="subsection-title">Recommended Properties to Formally Verify in Lean 4</h3>'
@@ -1368,7 +1399,11 @@ def render_html_report(
         sec_idx += 1
 
     if fv_proposal is not None:
-        sections.append(_render_fv_proposal_section(fv_proposal, f"{sec_idx:02d}"))
+        sections.append(
+            _render_fv_proposal_section(
+                fv_proposal, f"{sec_idx:02d}", languages=raw_langs
+            )
+        )
         nav_links.append(("fv-proposal", "Lean 4 Plan"))
         sec_idx += 1
 

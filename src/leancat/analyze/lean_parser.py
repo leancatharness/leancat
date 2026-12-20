@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -79,14 +79,36 @@ def _is_lean_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch in "_'’»"
 
 
-def mask_lean_code(source: str) -> str:
-    """Replace Lean 4 comments (-- and nested /- ... -/), string/char literals, and guillemet delimiters while preserving newlines."""
+def _mask_lean_range(source: str, start: int, stop_on_rbrace: bool) -> Tuple[List[str], int]:
+    """Mask Lean 4 comments, string/raw-string/char literals, and guillemets from `start`.
+
+    When `stop_on_rbrace` is True (inside an interpolated string `{...}` expression),
+    stops at the matching closing `}` at brace depth 0 and preserves code inside `{...}`
+    while still recursively masking nested comments and literals.
+    """
     out: List[str] = []
     n = len(source)
-    i = 0
+    i = start
+    brace_depth = 0
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
+
+        if stop_on_rbrace:
+            if ch == "{":
+                brace_depth += 1
+                out.append("{")
+                i += 1
+                continue
+            if ch == "}":
+                if brace_depth == 0:
+                    out.append("}")
+                    i += 1
+                    return out, i
+                brace_depth -= 1
+                out.append("}")
+                i += 1
+                continue
 
         # Line comment: --
         if ch == "-" and nxt == "-":
@@ -135,6 +157,26 @@ def mask_lean_code(source: str) -> str:
                 i += 1
             continue
 
+        # Lean 4 raw string literal: r#*"..."#* (no backslash escaping; exact `#` count match)
+        if ch == "r" and (i == 0 or not _is_lean_ident_char(source[i - 1])):
+            j = i + 1
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hash_count = j - (i + 1)
+                close_delim = '"' + ("#" * hash_count)
+                close_len = len(close_delim)
+                out.extend([" "] * (j - i + 1))
+                i = j + 1
+                while i < n:
+                    if source.startswith(close_delim, i):
+                        out.extend([" "] * close_len)
+                        i += close_len
+                        break
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                continue
+
         # Lean 4 character literal: 'c', '"', '\'', '\\', '\n', '\xHH', '\uHHHH'
         # Avoid prime suffixes on identifiers like x', cfg', s'.
         if ch == "'" and (i == 0 or not _is_lean_ident_char(source[i - 1])):
@@ -159,8 +201,9 @@ def mask_lean_code(source: str) -> str:
                 i += 3
                 continue
 
-        # Double-quoted string literal
+        # Double-quoted string literal (and Lean 4 interpolated strings such as s!"...", m!"...", f!"...")
         if ch == '"':
+            is_interp = i >= 2 and source[i - 1] == "!" and _is_lean_ident_char(source[i - 2])
             out.append(" ")
             i += 1
             while i < n:
@@ -170,6 +213,12 @@ def mask_lean_code(source: str) -> str:
                     out.append("\n" if source[i + 1] == "\n" else " ")
                     i += 2
                     continue
+                if is_interp and c == "{":
+                    out.append("{")
+                    i += 1
+                    inner_out, i = _mask_lean_range(source, i, stop_on_rbrace=True)
+                    out.extend(inner_out)
+                    continue
                 out.append("\n" if c == "\n" else " ")
                 i += 1
                 if c == '"':
@@ -178,6 +227,12 @@ def mask_lean_code(source: str) -> str:
 
         out.append(ch)
         i += 1
+    return out, i
+
+
+def mask_lean_code(source: str) -> str:
+    """Replace Lean 4 comments (-- and nested /- ... -/), string/raw-string/char literals, and guillemet delimiters while preserving newlines and interpolated string expressions."""
+    out, _ = _mask_lean_range(source, 0, stop_on_rbrace=False)
     return "".join(out)
 
 

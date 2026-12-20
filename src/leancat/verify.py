@@ -125,6 +125,8 @@ def audit_lean_source_safety(lean_source: str) -> None:
         (r"#eval\b", "#eval command"),
         (r"\brun_cmd\b", "run_cmd command"),
         (r"\bpartial\s+(?:def|instance)\b", "partial def"),
+        (r"\bset_option\s+linter\.", "set_option linter override"),
+        (r"\bset_option\s+warningAsError\s+false\b", "set_option warningAsError false"),
     )
     for pattern, label in forbidden:
         if re.search(pattern, masked):
