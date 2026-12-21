@@ -51,7 +51,44 @@ _PURE_LOG_SYSCALLS = frozenset({
     "sol_log_slice",
     "sol_log_pubkey",
     "sol_log_data",
+    "log",
+    "log_u64",
+    "log_64",
 })
+
+# Low-level `rattle-svm` runtime intrinsics (logging, abort, clock, rent, raw memory, PDA math)
+# that are NOT themselves Solana CPI/account authorization boundaries.
+_NON_BOUNDARY_SOL_CALLS = _PURE_LOG_SYSCALLS | frozenset({
+    "abort",
+    "sol_abort",
+    "slot",
+    "rent",
+    "clock",
+    "load_u8",
+    "load_u16",
+    "load_u32",
+    "load_u64",
+    "load_u128",
+    "store_u8",
+    "store_u16",
+    "store_u32",
+    "store_u64",
+    "store_u128",
+    "memcpy",
+    "memmove",
+    "memset",
+    "source_hash",
+    "source_sha256",
+    "try_find_program_address",
+    "create_program_address",
+    "sol_try_find_program_address",
+    "sol_create_program_address",
+})
+
+_HEAP_PTR_BASE_RE = re.compile(
+    r"\b(?:HEAP|CPI_IX|CPI_METAS|CPI_INFOS|CPI_DATA|CPI_SEEDS|CPI_SIGNERS|CPI_ADDRESS|CPI_BUMP|"
+    r"META_DATA|LAUNCH_ACCOUNTS|SEGMENTS|ACC_[A-Z0-9_]+)\b"
+)
 
 _SAFE_MATH_MARKERS = (
     "checked_add",
@@ -541,37 +578,346 @@ def _check_rat001_contracts(
 
 
 # ---------------------------------------------------------------------------
+# Workspace context helpers (shared across multi-file Rattle programs)
+# ---------------------------------------------------------------------------
+
+
+def _collect_workspace_consts(prog: RattleProgram, ir: Optional[RattleIR]) -> Dict[str, int]:
+    """Merge integer constants from `prog` and sibling programs in `ir` (including `BASE + OFF`)."""
+    consts: Dict[str, int] = {}
+    progs = list(ir.programs) if ir is not None else [prog]
+    for p in progs:
+        consts.update(p.consts)
+    consts.update(prog.consts)
+    # Resolve simple derived `const NAME: u64 = BASE + OFFSET;` declarations
+    derived_re = re.compile(
+        r"\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[A-Za-z0-9_]+\s*=\s*"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*([0-9][0-9_]*|0x[0-9a-fA-F_]+)\s*;"
+    )
+    for p in progs:
+        for m in derived_re.finditer(p.masked_source):
+            name, base_tok, off_tok = m.group(1), m.group(2), m.group(3)
+            if name not in consts and base_tok in consts:
+                off = _parse_int_literal(off_tok)
+                if off is not None:
+                    consts[name] = consts[base_tok] + off
+    return consts
+
+
+def _collect_workspace_field_bounds(
+    prog: RattleProgram,
+    ir: Optional[RattleIR],
+    consts: Dict[str, int],
+) -> Tuple[Dict[str, Tuple[Optional[int], Optional[int]]], Dict[str, int]]:
+    """Infer validated `(lo, hi)` bounds on struct fields and upper bounds on `d + FIELD` offsets."""
+    field_bounds: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+    offset_uppers: Dict[str, int] = {}
+    progs = list(ir.programs) if ir is not None else [prog]
+
+    for p in progs:
+        # Infer `MAX_<FIELD>` upper bounds when `<field>` is validated against `MAX_<FIELD>`
+        for cname, cval in p.consts.items():
+            if cname.startswith("MAX_") and cval >= 0:
+                base_field = cname[4:]
+                if base_field in consts and re.search(
+                    rf">\s*{re.escape(cname)}\b", p.masked_source
+                ):
+                    prev = offset_uppers.get(base_field)
+                    if prev is None or cval < prev:
+                        offset_uppers[base_field] = cval
+
+        # Track validated assignments `cfg.<field> = <var>;` where `<var>` has dominating bounds
+        for fn in p.functions:
+            fn_facts = _build_fn_domain_facts(fn, consts)
+            for am in re.finditer(
+                r"\b[A-Za-z_][A-Za-z0-9_]*\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;",
+                fn.masked_body,
+            ):
+                fld, rhs_var = am.group(1), am.group(2)
+                lo = fn_facts.get_lower(rhs_var)
+                hi = fn_facts.get_upper(rhs_var)
+                if lo is not None or hi is not None:
+                    if fld not in field_bounds:
+                        field_bounds[fld] = (lo, hi)
+                    else:
+                        plo, phi = field_bounds[fld]
+                        nlo = min(plo, lo) if (plo is not None and lo is not None) else None
+                        nhi = max(phi, hi) if (phi is not None and hi is not None) else None
+                        field_bounds[fld] = (nlo, nhi)
+
+    return field_bounds, offset_uppers
+
+
+def _collect_caller_param_bounds(
+    prog: RattleProgram,
+    consts: Dict[str, int],
+) -> Dict[str, Dict[int, Tuple[Optional[int], Optional[int]]]]:
+    """For non-pub/internal functions in `prog`, propagate sound `(lo, hi)` bounds held at ALL call sites."""
+    fn_by_name = {fn.name: fn for fn in prog.functions}
+    call_sites: Dict[str, List[List[Tuple[Optional[int], Optional[int]]]]] = {}
+
+    for caller in prog.functions:
+        caller_facts = _build_fn_domain_facts(caller, consts)
+        clean = _strip_contracts_from_masked_body(caller.masked_body)
+        if_spans = _collect_if_branch_spans(clean)
+        for cm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", clean):
+            callee = cm.group(1)
+            if callee not in fn_by_name or callee == caller.name:
+                continue
+            target_fn = fn_by_name[callee]
+            if target_fn.is_pub or target_fn.is_entrypoint or target_fn.is_extern:
+                continue
+            open_p = cm.end() - 1
+            close_p = _find_matching(clean, open_p, "(", ")")
+            if close_p == -1:
+                continue
+            arg_str = clean[open_p + 1 : close_p]
+            raw_args = _split_top_level_args(arg_str)
+            if len(raw_args) != len(target_fn.params):
+                continue
+            local_facts = _facts_at_body_offset(cm.start(), caller_facts, if_spans)
+            arg_bounds: List[Tuple[Optional[int], Optional[int]]] = []
+            for a in raw_args:
+                arg_bounds.append((local_facts.get_lower(a), local_facts.get_upper(a)))
+            call_sites.setdefault(callee, []).append(arg_bounds)
+
+    out: Dict[str, Dict[int, Tuple[Optional[int], Optional[int]]]] = {}
+    for callee, sites in call_sites.items():
+        if not sites:
+            continue
+        arity = len(sites[0])
+        pbounds: Dict[int, Tuple[Optional[int], Optional[int]]] = {}
+        for idx in range(arity):
+            los = [s[idx][0] for s in sites]
+            his = [s[idx][1] for s in sites]
+            lo = min(los) if all(v is not None for v in los) else None
+            hi = max(his) if all(v is not None for v in his) else None
+            if lo is not None or hi is not None:
+                pbounds[idx] = (lo, hi)
+        if pbounds:
+            out[callee] = pbounds
+    return out
+
+
+def _split_top_level_args(text: str) -> List[str]:
+    """Split comma-separated function call arguments at nesting depth 0."""
+    parts: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail or parts:
+        parts.append(tail)
+    return parts
+
+
+# ---------------------------------------------------------------------------
 # RAT-002: Unverified Solana extern / sol_* syscall & account boundaries
 # ---------------------------------------------------------------------------
+
+_SIGNER_CHECK_RE = re.compile(
+    r"\.(?:is_signer|signer)\b"
+    r"|\b(?:is_signer|signer|check_signer|require_signer|assert_signer|verify_signer|has_signer)\s*\("
+    r"|\bSigner\s*<"
+    r"|\b(?:ACC_IS_SIGNER|IS_SIGNER)\b"
+)
+
+_OWNER_CHECK_RE = re.compile(
+    r"\.owner\b"
+    r"|\b(?:check_owner|require_owner|assert_owner|verify_owner|owner_eq)\s*\("
+    r"|\b(?:ACC_OWNER|TA_OWNER)\b"
+    r"|\+\s*OWNER\b"
+)
+
+_CPI_PROG_OR_PDA_RE = re.compile(
+    r"\b(?:find_program_address|create_program_address|sol_create_program_address|"
+    r"sol_try_find_program_address|try_find_program_address|derive_pda|check_pda|verify_pda|"
+    r"pda|program_id|TOKEN_PROGRAM_ID|SYSTEM_PROGRAM_ID|expected_program|program\.key|callee\.key)\b"
+    r"|\b(?:token_program_id|system_program_id|metadata_program_id|pool_program_id|"
+    r"cpmm_program_id|associated_token_program_id|is_found_address|cpi_find_address|"
+    r"authority_seeds|check_cpmm_accounts|check_token_accounts|check_curve_accounts|"
+    r"token_account_of)\s*\("
+)
+
+_ACCOUNT_INFO_SIG_RE = re.compile(r"\b(?:AccountInfo|ProgramResult|Context\s*<|Signer\s*<)\b")
+
+
+def _extract_called_fn_names(masked_body: str) -> Set[str]:
+    return {m.group(1) for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", masked_body)}
+
+
+def _transitive_check_flags(
+    fn: RattleFn,
+    fn_lookup: Dict[str, RattleFn],
+    max_hops: int = 2,
+) -> Tuple[bool, bool, bool]:
+    """Return `(has_signer, has_owner, has_prog_or_pda)` across `fn` and up to `max_hops` callees."""
+    visited: Set[str] = {fn.name}
+    frontier: List[RattleFn] = [fn]
+    has_signer = False
+    has_owner = False
+    has_prog_or_pda = False
+
+    for hop in range(max_hops + 1):
+        next_frontier: List[RattleFn] = []
+        for cur in frontier:
+            blob = "\n".join([cur.masked_body, cur.raw_params] + [c.expr for c in cur.contracts])
+            if not has_signer and _SIGNER_CHECK_RE.search(blob):
+                has_signer = True
+            if not has_owner and _OWNER_CHECK_RE.search(blob):
+                has_owner = True
+            if not has_prog_or_pda and _CPI_PROG_OR_PDA_RE.search(blob):
+                has_prog_or_pda = True
+            if hop < max_hops:
+                for cname in _extract_called_fn_names(cur.masked_body):
+                    if cname not in visited and cname in fn_lookup:
+                        visited.add(cname)
+                        next_frontier.append(fn_lookup[cname])
+        if has_signer and has_owner and has_prog_or_pda:
+            break
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    return has_signer, has_owner, has_prog_or_pda
+
+
+def _transitive_boundary_ops(
+    fn: RattleFn,
+    fn_lookup: Dict[str, RattleFn],
+    explicit_extern_names: Set[str],
+    max_hops: int = 2,
+) -> Tuple[bool, bool]:
+    """Return `(does_boundary_op, does_cpi)` across `fn` and up to `max_hops` callees."""
+    visited: Set[str] = {fn.name}
+    frontier: List[RattleFn] = [fn]
+    does_op = False
+    does_cpi = False
+
+    for hop in range(max_hops + 1):
+        next_frontier: List[RattleFn] = []
+        for cur in frontier:
+            cur_boundary_calls = [
+                c
+                for c in cur.extern_calls
+                if (c.split("::")[-1] in explicit_extern_names)
+                or (c.split("::")[-1].lower() not in _NON_BOUNDARY_SOL_CALLS)
+            ]
+            if cur_boundary_calls or re.search(
+                r"\b(?:invoke|invoke_signed|sol_invoke|sol_invoke_signed|sol_invoke_c|transfer|"
+                r"borrow_mut_data|try_borrow_mut_data|set_lamports|write_account|sol_memcpy|"
+                r"sol_set_return_data|accounts\s*\[)\b|\.(?:lamports|data)\b",
+                cur.masked_body,
+            ):
+                does_op = True
+            if re.search(
+                r"\b(?:sol_invoke|sol_invoke_signed|sol_invoke_c|invoke|invoke_signed|cpi::)\b",
+                cur.masked_body,
+            ) or any("invoke" in c.lower() or "cpi" in c.lower() for c in cur_boundary_calls):
+                does_cpi = True
+                does_op = True
+            if hop < max_hops:
+                for cname in _extract_called_fn_names(cur.masked_body):
+                    if cname not in visited and cname in fn_lookup:
+                        visited.add(cname)
+                        next_frontier.append(fn_lookup[cname])
+        if does_op and does_cpi:
+            break
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    return does_op, does_cpi
 
 
 def _check_rat002_extern_boundaries(
     prog: RattleProgram,
     files: Dict[str, str],
+    ir: Optional[RattleIR] = None,
 ) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
     has_sol_import = any(imp.is_sol for imp in prog.imports)
     non_log_extern_decls = [e for e in prog.externs if e.name.lower() not in _PURE_LOG_SYSCALLS]
+    explicit_extern_names = {e.name for e in non_log_extern_decls}
+
+    # Build lookup of intra-file functions (+ workspace public functions for multi-file modules)
+    fn_lookup: Dict[str, RattleFn] = {}
+    if ir is not None:
+        for other in ir.programs:
+            if other.file != prog.file:
+                for ofn in other.functions:
+                    if ofn.is_pub:
+                        fn_lookup.setdefault(ofn.name, ofn)
+    for fn in prog.functions:
+        fn_lookup[fn.name] = fn
+
+    entrypoints = [fn for fn in prog.functions if fn.is_entrypoint]
+    has_entrypoint = bool(entrypoints)
+    dispatched_handlers: Set[str] = set()
+    for ep in entrypoints:
+        for cname in _extract_called_fn_names(ep.masked_body):
+            if cname in fn_lookup and cname not in ("account", "accounts_ok", "check_accounts", "next_account", "program_id_at", "ix_data_at"):
+                dispatched_handlers.add(cname)
 
     flagged_any_fn = False
     for fn in prog.functions:
-        non_log_calls = [
-            c for c in fn.extern_calls if c.split("::")[-1].lower() not in _PURE_LOG_SYSCALLS
+        boundary_calls = [
+            c
+            for c in fn.extern_calls
+            if (c.split("::")[-1] in explicit_extern_names)
+            or (c.split("::")[-1].lower() not in _NON_BOUNDARY_SOL_CALLS)
         ]
         # Combine masked body + contract expressions + params for boundary check detection
         check_blob = "\n".join(
             [fn.masked_body, fn.raw_params] + [c.expr for c in fn.contracts]
         )
+        sig_blob = f"{fn.raw_params} -> {fn.return_type}"
+        has_account_info_sig = bool(_ACCOUNT_INFO_SIG_RE.search(sig_blob))
+        calls_explicit_extern = any(c.split("::")[-1] in explicit_extern_names for c in boundary_calls)
+
+        # Skip pure math / syscall-wrapper / C-ABI helper functions that are NOT entrypoints,
+        # NOT dispatched instruction handlers, do NOT take AccountInfo/ProgramResult, and do NOT
+        # invoke explicit `extern "sol"` declarations.
+        if not fn.is_entrypoint and not fn.is_extern and not has_account_info_sig and not calls_explicit_extern:
+            if has_entrypoint and fn.name not in dispatched_handlers:
+                continue
+            if not has_entrypoint and not non_log_extern_decls:
+                # Helper library module (e.g., `v3/cpi.rt`, `v3/curve.rt`) with raw u64 C-ABI wrappers
+                if all(
+                    pt.strip().lstrip("&").replace("mut ", "").strip() in _UNSIGNED_TYPES | {"bool", ""}
+                    for _, pt in fn.params
+                ):
+                    continue
+
+        is_dispatched_handler = fn.name in dispatched_handlers
+        trans_boundary_op = False
+        trans_cpi = False
+        if is_dispatched_handler:
+            trans_boundary_op, trans_cpi = _transitive_boundary_ops(
+                fn, fn_lookup, explicit_extern_names, max_hops=2
+            )
 
         uses_sol_boundary = (
             fn.is_entrypoint
             or fn.is_extern
-            or bool(non_log_calls)
+            or bool(boundary_calls)
+            or trans_boundary_op
             or (
                 has_sol_import
                 and bool(
                     re.search(
-                        r"\b(?:AccountInfo|accounts|invoke|invoke_signed|transfer|borrow_mut_data|lamports|sol_)\b",
+                        r"\b(?:AccountInfo|accounts|invoke|invoke_signed|transfer|borrow_mut_data|sol_)\b",
                         check_blob,
                     )
                 )
@@ -581,39 +927,53 @@ def _check_rat002_extern_boundaries(
             continue
 
         # Detect whether this function actually touches accounts/CPI/storage/externs
-        does_boundary_op = bool(non_log_calls) or fn.is_entrypoint or fn.is_extern or bool(
+        direct_cpi_or_mut = bool(boundary_calls) or bool(
             re.search(
-                r"\b(?:invoke|invoke_signed|transfer|borrow_mut_data|try_borrow_mut_data|lamports|set_lamports|write_account|store|sol_memcpy|sol_set_return_data|accounts\s*\[)\b",
+                r"\b(?:invoke|invoke_signed|sol_invoke|sol_invoke_signed|sol_invoke_c|transfer|"
+                r"borrow_mut_data|try_borrow_mut_data|set_lamports|write_account|sol_memcpy|"
+                r"sol_set_return_data|accounts\s*\[)\b|\.(?:lamports|data)\b",
                 fn.masked_body,
             )
         )
+        does_boundary_op = direct_cpi_or_mut or trans_boundary_op or fn.is_entrypoint or fn.is_extern
         if not does_boundary_op:
             continue
 
-        has_signer = bool(
-            re.search(
-                r"\.(?:is_signer|signer)\b|\b(?:is_signer|check_signer|require_signer|assert_signer|verify_signer|has_signer)\s*\(|\bSigner\s*<",
-                check_blob,
+        # Check direct + transitive (up to 2 hops) authorization checks
+        has_signer, has_owner, has_prog_or_pda = _transitive_check_flags(fn, fn_lookup, max_hops=2)
+
+        does_cpi = (
+            trans_cpi
+            or bool(
+                re.search(
+                    r"\b(?:sol_invoke|sol_invoke_signed|sol_invoke_c|invoke|invoke_signed|cpi::)\b",
+                    fn.masked_body,
+                )
             )
+            or any("invoke" in c.lower() or "cpi" in c.lower() for c in boundary_calls)
         )
-        has_owner = bool(
-            re.search(
-                r"\.owner\b|\b(?:check_owner|require_owner|assert_owner|verify_owner|owner_eq)\s*\(",
-                check_blob,
+
+        # For `#[entrypoint]` dispatchers that validate accounts and delegate to intra-file
+        # handlers (without performing direct unguarded CPI/mutations in the dispatcher body),
+        # require ALL dispatched handlers to enforce signer & owner checks (never let one guarded
+        # sibling mask an unguarded sibling).
+        if fn.is_entrypoint and not direct_cpi_or_mut:
+            ep_validates_accounts = bool(
+                re.search(r"\b(?:check_accounts|accounts_ok)\s*\(", fn.masked_body)
             )
-        )
-        does_cpi = bool(
-            re.search(
-                r"\b(?:sol_invoke|sol_invoke_signed|sol_invoke_c|invoke|invoke_signed|cpi::)\b",
-                fn.masked_body,
-            )
-        ) or any("invoke" in c.lower() or "cpi" in c.lower() for c in non_log_calls)
-        has_prog_or_pda = bool(
-            re.search(
-                r"\b(?:find_program_address|create_program_address|sol_create_program_address|sol_try_find_program_address|derive_pda|check_pda|verify_pda|pda|program_id|TOKEN_PROGRAM_ID|SYSTEM_PROGRAM_ID|expected_program|program\.key|callee\.key)\b",
-                check_blob,
-            )
-        )
+            ep_handlers = [
+                fn_lookup[cname]
+                for cname in _extract_called_fn_names(fn.masked_body)
+                if cname in fn_lookup and cname in dispatched_handlers
+            ]
+            if ep_validates_accounts and ep_handlers:
+                h_flags = [_transitive_check_flags(hfn, fn_lookup, max_hops=2) for hfn in ep_handlers]
+                if all(hs for hs, _, _ in h_flags):
+                    has_signer = True
+                if all(ho for _, ho, _ in h_flags):
+                    has_owner = True
+                if all(hp for _, _, hp in h_flags):
+                    has_prog_or_pda = True
 
         missing: List[str] = []
         if not has_signer:
@@ -641,7 +1001,7 @@ def _check_rat002_extern_boundaries(
                     source="static_analyzer",
                     summary=(
                         f"Solana boundary function `{fn.name}` invokes extern/account/CPI operations "
-                        f"({', '.join(non_log_calls[:4]) or 'entrypoint account access'}) without "
+                        f"({', '.join(boundary_calls[:4]) or 'entrypoint account access'}) without "
                         f"{', '.join(missing)}."
                     ),
                     root_cause=(
@@ -894,6 +1254,19 @@ class _DomainFacts:
             for kl in self._equiv(lo):
                 self.ge_pairs.add((kh, kl))
 
+    def clear_var(self, atom: str) -> None:
+        """Invalidate all cached bounds, positivity, aliases, and relational facts for reassigned `atom`."""
+        ca = _canonical_atom(atom)
+        if not ca:
+            return
+        self.lower.pop(ca, None)
+        self.upper.pop(ca, None)
+        self.positive.discard(ca)
+        for peer in list(self.aliases.pop(ca, ())):
+            if peer in self.aliases:
+                self.aliases[peer].discard(ca)
+        self.ge_pairs = {(h, l) for (h, l) in self.ge_pairs if h != ca and l != ca}
+
     def get_lower(self, expr: str) -> Optional[int]:
         s = _strip_outer_parens(expr)
         num = _parse_num_or_const(s, self.consts)
@@ -903,10 +1276,31 @@ class _DomainFacts:
         best: Optional[int] = None
         for k in self._equiv(ca):
             v = self.lower.get(k)
-            if v is not None and (best is None or v > best):
+            if v is not None and (best is not None and v > best or best is None):
                 best = v
         if best is not None:
             return best
+        # Power-of-two left shift `1 << k` is always >= 1 (for valid bit shift)
+        shl_parts = _split_top_level_str_op(s, "<<")
+        if shl_parts is not None:
+            l_base = _parse_num_or_const(shl_parts[0], self.consts)
+            if l_base is not None and l_base >= 1:
+                return l_base
+        # Newton step `(x + n / x) / 2` with `x >= 1` and `n >= 2` is always >= 1
+        div_parts = _split_top_level_binop(s, "/")
+        if div_parts is not None:
+            d_num, d_den = div_parts
+            c_den = _parse_num_or_const(d_den, self.consts)
+            if c_den == 2:
+                sp = _split_top_level_sum(_strip_outer_parens(d_num))
+                if len(sp) == 2:
+                    t0, t1 = sp[0].strip(), sp[1].strip()
+                    inner_div = _split_top_level_binop(t1, "/")
+                    if inner_div is not None and _canonical_atom(inner_div[1]) == _canonical_atom(t0):
+                        lo_x = self.get_lower(t0)
+                        lo_n = self.get_lower(inner_div[0])
+                        if lo_x is not None and lo_x >= 1 and lo_n is not None and lo_n >= 2:
+                            return 1
         # Sum of terms `a + b`
         if "+" in s and "-" not in s and "/" not in s:
             parts = _split_top_level_sum(s)
@@ -942,14 +1336,39 @@ class _DomainFacts:
                 best = v
         if best is not None:
             return best
-        # Division `a / b`: if upper(a) known and lower(b) >= 1 -> upper(a) // lower(b)
+        # Bitwise AND `expr & mask` (upper <= mask when mask >= 0)
+        and_parts = _split_top_level_binop(s, "&")
+        if and_parts is not None:
+            u_l = self.get_upper(and_parts[0])
+            u_r = self.get_upper(and_parts[1])
+            cands = [v for v in (u_l, u_r) if v is not None and v >= 0]
+            if cands:
+                return min(cands)
+        # Right shift `expr >> shift` (on u64, upper <= (upper(expr) or u64::MAX) >> shift)
+        shr_parts = _split_top_level_str_op(s, ">>")
+        if shr_parts is not None:
+            sh = _parse_num_or_const(shr_parts[1], self.consts)
+            if sh is not None and 1 <= sh < 64:
+                u_base = self.get_upper(shr_parts[0])
+                base_max = u_base if u_base is not None else _U64_MAX
+                if base_max >= 0:
+                    return base_max >> sh
+        # Modulo `a % b`: if upper(b) known and >= 1 -> upper(b) - 1
+        mod_parts = _split_top_level_binop(s, "%")
+        if mod_parts is not None:
+            u_mod = self.get_upper(mod_parts[1])
+            if u_mod is not None and u_mod >= 1:
+                return u_mod - 1
+        # Division `a / b`: if lower(b) >= 1 -> (upper(a) or u64::MAX) // lower(b)
         div_parts = _split_top_level_binop(s, "/")
         if div_parts is not None:
             num_expr, den_expr = div_parts
             u_num = self.get_upper(num_expr)
             l_den = self.get_lower(den_expr)
-            if u_num is not None and l_den is not None and l_den >= 1:
-                return u_num // l_den
+            if l_den is not None and l_den >= 1:
+                base_num = u_num if u_num is not None else _U64_MAX
+                if base_num >= 0:
+                    return base_num // l_den
             if u_num is not None and self.is_positive(den_expr):
                 return u_num
             return None
@@ -1009,6 +1428,34 @@ class _DomainFacts:
             for kl in self._equiv(clo):
                 if (kh, kl) in self.ge_pairs:
                     return True
+        # Additive unsigned LHS `A + B >= C` holds whenever any summand satisfies `>= C`
+        sum_parts = _split_top_level_sum(_strip_outer_parens(hi))
+        if len(sum_parts) >= 2 and any(self.is_ge(p, lo) for p in sum_parts):
+            return True
+        # Guard `A >= B + C` implies `A >= B`, `A >= C`, and `(A - B) >= C`
+        sub_lhs_parts = _split_top_level_binop(_strip_outer_parens(hi), "-")
+        if sub_lhs_parts is not None:
+            base_hi, first_sub = _canonical_atom(sub_lhs_parts[0]), _canonical_atom(sub_lhs_parts[1])
+            for pair_hi, pair_lo in self.ge_pairs:
+                if pair_hi in self._equiv(base_hi) and "+" in pair_lo:
+                    sp = [_canonical_atom(p) for p in _split_top_level_sum(pair_lo)]
+                    if len(sp) == 2 and {first_sub, clo} == set(sp):
+                        return True
+        for pair_hi, pair_lo in self.ge_pairs:
+            if pair_hi in self._equiv(chi) and "+" in pair_lo:
+                sp = [_canonical_atom(p) for p in _split_top_level_sum(pair_lo)]
+                if any(p in self._equiv(clo) for p in sp):
+                    return True
+        # Guard `(x + z) >= lo` where `z == 0` implies `x >= lo`
+        for pair_hi, pair_lo in self.ge_pairs:
+            if pair_lo in self._equiv(clo) and "+" in pair_hi:
+                sp = _split_top_level_sum(pair_hi)
+                if len(sp) == 2:
+                    a_can, b_can = _canonical_atom(sp[0]), _canonical_atom(sp[1])
+                    if a_can in self._equiv(chi) and self.get_lower(b_can) == 0 and self.get_upper(b_can) == 0:
+                        return True
+                    if b_can in self._equiv(chi) and self.get_lower(a_can) == 0 and self.get_upper(a_can) == 0:
+                        return True
         hi_lo = self.get_lower(hi)
         lo_hi = self.get_upper(lo)
         if hi_lo is not None and lo_hi is not None and hi_lo >= lo_hi:
@@ -1088,6 +1535,7 @@ def _split_top_level_binop(expr: str, op_ch: str) -> Optional[Tuple[str, str]]:
     s = _strip_outer_parens(expr)
     depth = 0
     last_idx = -1
+    n = len(s)
     for i, ch in enumerate(s):
         if ch in "([{":
             depth += 1
@@ -1096,13 +1544,43 @@ def _split_top_level_binop(expr: str, op_ch: str) -> Optional[Tuple[str, str]]:
         elif depth == 0 and ch == op_ch:
             if op_ch == "-" and i == 0:
                 continue
-            if op_ch == "-" and i + 1 < len(s) and s[i + 1] == ">":
+            if op_ch == "-" and i + 1 < n and s[i + 1] == ">":
+                continue
+            if op_ch == "&" and ((i + 1 < n and s[i + 1] == "&") or (i > 0 and s[i - 1] == "&")):
                 continue
             last_idx = i
     if last_idx == -1:
         return None
     lhs = s[:last_idx].strip()
     rhs = s[last_idx + 1 :].strip()
+    if not lhs or not rhs:
+        return None
+    return lhs, rhs
+
+
+def _split_top_level_str_op(expr: str, op: str) -> Optional[Tuple[str, str]]:
+    """Split `expr` on the last top-level occurrence of a multi-char operator like `>>` or `<<`."""
+    s = _strip_outer_parens(expr)
+    depth = 0
+    last_idx = -1
+    olen = len(op)
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and s.startswith(op, i):
+            last_idx = i
+            i += olen
+            continue
+        i += 1
+    if last_idx == -1:
+        return None
+    lhs = s[:last_idx].strip()
+    rhs = s[last_idx + olen :].strip()
     if not lhs or not rhs:
         return None
     return lhs, rhs
@@ -1158,15 +1636,97 @@ def _split_top_level_mul(expr: str) -> List[str]:
     return parts
 
 
-def _build_fn_domain_facts(fn: RattleFn, consts: Dict[str, int]) -> _DomainFacts:
-    facts = _DomainFacts(consts)
+def _extract_top_level_early_guards(masked_body: str, base_line: int) -> List[Tuple[int, str]]:
+    """Return `(line_no, cond_str)` for unconditional top-level `if <cond> { return/abort; }` guards (depth 0, not `else if`)."""
+    guards: List[Tuple[int, str]] = []
+    n = len(masked_body)
+    depth = 0
+    i = 0
+    while i < n:
+        ch = masked_body[i]
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and masked_body.startswith("if", i):
+            prev_ok = i == 0 or not (masked_body[i - 1].isalnum() or masked_body[i - 1] == "_")
+            next_ok = i + 2 >= n or not (masked_body[i + 2].isalnum() or masked_body[i + 2] == "_")
+            if prev_ok and next_ok:
+                # Reject `else if`
+                before = masked_body[:i].rstrip()
+                if not re.search(r"\belse$", before):
+                    cond_start = i + 2
+                    pdepth = 0
+                    brace_idx = -1
+                    for k in range(cond_start, n):
+                        c = masked_body[k]
+                        if c in "([":
+                            pdepth += 1
+                        elif c in ")]":
+                            pdepth = max(0, pdepth - 1)
+                        elif c == "{" and pdepth == 0:
+                            brace_idx = k
+                            break
+                        elif c in ";}" and pdepth == 0:
+                            break
+                    if brace_idx != -1:
+                        close_idx = _find_matching(masked_body, brace_idx, "{", "}")
+                        if close_idx != -1:
+                            cond_str = masked_body[cond_start:brace_idx].strip()
+                            then_body = masked_body[brace_idx + 1 : close_idx]
+                            after = masked_body[close_idx + 1 :].lstrip()
+                            has_else = bool(re.match(r"^else\b", after))
+                            is_exit = bool(
+                                re.search(r"\b(?:return|revert|abort|panic!|unreachable!)\b", then_body)
+                            )
+                            if is_exit and not has_else and cond_str:
+                                gline = base_line + masked_body.count("\n", 0, i)
+                                guards.append((gline, cond_str))
+                            i = close_idx + 1
+                            continue
+        i += 1
+    return guards
 
-    # 1. Local single-assignment aliases (`let x = args[2];`)
+
+def _find_reassigned_vars(masked_body: str) -> Set[str]:
+    """Return all local variable names reassigned via `v = ...`, `v += ...`, etc. (excluding `let [mut] v =`)."""
+    reassigned: Set[str] = set()
+    for m in re.finditer(r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)", masked_body):
+        var = m.group(1)
+        if var in ("let", "mut", "const", "if", "while", "for", "return"):
+            continue
+        before = masked_body[: m.start()].rstrip()
+        if re.search(r"\b(?:let|mut|const)$", before):
+            continue
+        if before.endswith((":", ".", "!", "<", ">", "=")):
+            continue
+        reassigned.add(var)
+    return reassigned
+
+
+def _build_fn_domain_facts(
+    fn: RattleFn,
+    consts: Dict[str, int],
+    field_bounds: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None,
+    offset_uppers: Optional[Dict[str, int]] = None,
+    caller_bounds: Optional[Dict[int, Tuple[Optional[int], Optional[int]]]] = None,
+) -> _DomainFacts:
+    facts = _DomainFacts(consts)
+    reassigned_vars = _find_reassigned_vars(fn.masked_body)
+
+    # 1. Local single-assignment aliases & known bounds (`let x = args[2];`, `let a0 = a & LOW_32;`)
+    #    Skip reassigned `let mut` variables so initial literals don't mask later untrusted writes!
     for m in re.finditer(
         r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*([^;]+);",
         fn.masked_body,
     ):
         lhs = m.group(1).strip()
+        if lhs in reassigned_vars:
+            continue
         rhs = m.group(2).strip()
         if _ATOM_RE.fullmatch(rhs):
             facts.link_alias(lhs, rhs)
@@ -1175,26 +1735,65 @@ def _build_fn_domain_facts(fn: RattleFn, consts: Dict[str, int]) -> _DomainFacts
             if num is not None:
                 facts.add_lower(lhs, num)
                 facts.add_upper(lhs, num)
+            else:
+                # Track bounds from `load_u64(d + FIELD)` when `MAX_<FIELD>` validated
+                if offset_uppers:
+                    lm_off = re.fullmatch(
+                        r"load_u(?:8|16|32|64)\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\+\s*([A-Z][A-Z0-9_]*)\s*\)",
+                        rhs,
+                    )
+                    if lm_off and lm_off.group(1) in offset_uppers:
+                        facts.add_upper(lhs, offset_uppers[lm_off.group(1)])
+                # Track workspace-validated struct field bounds (`Config::at(c).segment_count`)
+                if field_bounds:
+                    fm = re.search(r"\.([A-Za-z_][A-Za-z0-9_]*)$", rhs)
+                    if fm and fm.group(1) in field_bounds:
+                        flo, fhi = field_bounds[fm.group(1)]
+                        if flo is not None:
+                            facts.add_lower(lhs, flo)
+                        if fhi is not None:
+                            facts.add_upper(lhs, fhi)
 
     # 2. Parameter types (narrow unsigned types have small upper bounds; all unsigned >= 0)
-    for pname, ptype in fn.params:
+    for idx, (pname, ptype) in enumerate(fn.params):
         pt = ptype.strip().lstrip("&").replace("mut ", "").strip()
         if pt in _UNSIGNED_TYPES:
             facts.add_lower(pname, 0)
             if pt in ("u8", "u16", "u32"):
                 facts.add_upper(pname, _TYPE_MAX[pt])
+        if caller_bounds and idx in caller_bounds:
+            clo, chi = caller_bounds[idx]
+            if clo is not None:
+                facts.add_lower(pname, clo)
+            if chi is not None:
+                facts.add_upper(pname, chi)
 
     # 3. `requires` contracts
     for c in fn.contracts:
         if c.kind == "requires":
             facts.ingest_positive_cond(c.expr)
 
-    # 4. Domain guards (`if bad { return ...; }` -> `!bad`, and `ASSERT:cond` -> `cond`)
+    # 4. Unconditional top-level early-return domain guards & `ASSERT:` guards
+    base_line = fn.body_start_line if fn.body_start_line > 0 else fn.line
+    for _, guard in _extract_top_level_early_guards(fn.masked_body, base_line):
+        facts.ingest_negated_cond(guard)
     for _, guard in fn.domain_guards:
         if guard.startswith("ASSERT:"):
             facts.ingest_positive_cond(guard[7:])
-        else:
-            facts.ingest_negated_cond(guard)
+
+    # 5. Workspace-validated struct field expressions occurring directly in body (e.g. `Config::at(c).segment_count`)
+    if field_bounds:
+        for fm in re.finditer(
+            r"([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*\([^()]*\)\.([A-Za-z_][A-Za-z0-9_]*))",
+            fn.masked_body,
+        ):
+            full_expr, fld = fm.group(1), fm.group(2)
+            if fld in field_bounds:
+                flo, fhi = field_bounds[fld]
+                if flo is not None:
+                    facts.add_lower(full_expr, flo)
+                if fhi is not None:
+                    facts.add_upper(full_expr, fhi)
 
     return facts
 
@@ -1202,6 +1801,28 @@ def _build_fn_domain_facts(fn: RattleFn, consts: Dict[str, int]) -> _DomainFacts
 def _line_has_safe_math(line_text: str) -> bool:
     low = line_text.lower()
     return any(m in low for m in _SAFE_MATH_MARKERS)
+
+
+def _collect_u128_vars(fn: RattleFn) -> Set[str]:
+    """Identify parameters and local variables that hold `u128` values inside `fn`."""
+    u128_vars: Set[str] = set()
+    for pname, ptype in fn.params:
+        pt = ptype.strip().lstrip("&").replace("mut ", "").strip()
+        if pt == "u128":
+            u128_vars.add(pname)
+    for m in re.finditer(
+        r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([^=;]+))?=\s*([^;]+);",
+        fn.masked_body,
+    ):
+        var = m.group(1).strip()
+        ty = (m.group(2) or "").strip()
+        rhs = m.group(3).strip()
+        if ty == "u128" or ("as u128" in rhs and not re.search(r"\bas\s+u(?:8|16|32|64|size)\s*$", rhs)):
+            u128_vars.add(var)
+        elif u128_vars and not re.search(r"\bas\s+u(?:8|16|32|64|size)\s*$", rhs):
+            if any(re.search(rf"\b{re.escape(uv)}\b", rhs) for uv in u128_vars):
+                u128_vars.add(var)
+    return u128_vars
 
 
 def _collect_if_branch_spans(
@@ -1244,12 +1865,70 @@ def _collect_if_branch_spans(
     return spans
 
 
+def _collect_scoped_early_guards(
+    masked_body: str,
+) -> List[Tuple[int, int, str]]:
+    """Collect `(guard_end_offset, enclosing_block_close, cond_str)` for early-return guards inside any block."""
+    out: List[Tuple[int, int, str]] = []
+    n = len(masked_body)
+    # Build stack of enclosing `{ ... }` blocks via single pass
+    block_stack: List[int] = []
+    block_end_by_start: Dict[int, int] = {}
+    for pos, ch in enumerate(masked_body):
+        if ch == "{":
+            block_stack.append(pos)
+        elif ch == "}" and block_stack:
+            s = block_stack.pop()
+            block_end_by_start[s] = pos
+
+    for im in re.finditer(r"\bif\b", masked_body):
+        before = masked_body[: im.start()].rstrip()
+        if re.search(r"\belse$", before):
+            continue
+        cond_start = im.end()
+        depth = 0
+        then_open = -1
+        for k in range(cond_start, n):
+            c = masked_body[k]
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth = max(0, depth - 1)
+            elif c == "{" and depth == 0:
+                then_open = k
+                break
+            elif c in ";}" and depth == 0:
+                break
+        if then_open == -1:
+            continue
+        then_close = _find_matching(masked_body, then_open, "{", "}")
+        if then_close == -1:
+            continue
+        after = masked_body[then_close + 1 :].lstrip()
+        if re.match(r"^else\b", after):
+            continue
+        then_body = masked_body[then_open + 1 : then_close]
+        if not re.search(r"\b(?:return|revert|abort|panic!|unreachable!)\b", then_body):
+            continue
+        cond_str = masked_body[cond_start:then_open].strip()
+        if not cond_str:
+            continue
+        # Find tightest enclosing block containing `im.start()`
+        enclosing_end = n
+        for bs, be in block_end_by_start.items():
+            if bs < im.start() < be and be < enclosing_end:
+                enclosing_end = be
+        out.append((then_close + 1, enclosing_end, cond_str))
+    return out
+
+
 def _facts_at_body_offset(
     abs_offset: int,
     base_facts: _DomainFacts,
     if_spans: Sequence[Tuple[int, int, Optional[int], Optional[int], str]],
+    scoped_guards: Sequence[Tuple[int, int, str]] = (),
 ) -> _DomainFacts:
-    """Enrich `base_facts` with all enclosing `if <cond> { ... } else { ... }` guards at `abs_offset`."""
+    """Enrich `base_facts` with enclosing `if/else` spans and preceding in-scope early-return guards."""
     facts = base_facts
     cloned = False
     for then_open, then_close, else_open, else_close, cond_str in if_spans:
@@ -1263,85 +1942,326 @@ def _facts_at_body_offset(
                 facts = facts.clone()
                 cloned = True
             facts.ingest_negated_cond(cond_str)
+    for guard_end, scope_end, cond_str in scoped_guards:
+        if guard_end <= abs_offset < scope_end:
+            if not cloned:
+                facts = facts.clone()
+                cloned = True
+            facts.ingest_negated_cond(cond_str)
     return facts
 
 
+def _ingest_short_circuit_prefix(line: str, op_idx: int, facts: _DomainFacts) -> _DomainFacts:
+    """For expressions inside `if A || B || <expr>` or `if A && B && <expr>`, ingest short-circuit facts."""
+    prefix = line[:op_idx]
+    m_if = re.search(r"\bif\b", prefix)
+    if not m_if:
+        return facts
+    cond_prefix = prefix[m_if.end() :]
+    # Only apply if we're still at depth 0 of the `if` condition (no `{` yet)
+    if "{" in cond_prefix:
+        return facts
+    if "||" not in cond_prefix and "&&" not in cond_prefix:
+        return facts
+    cloned = facts.clone()
+    # Split on top-level `||`; all complete disjuncts BEFORE the last one must be FALSE
+    if "||" in cond_prefix:
+        disjs = _split_top_level_logical(cond_prefix, "||")
+        for d in disjs[:-1]:
+            if d:
+                cloned.ingest_negated_cond(d)
+        tail = disjs[-1] if disjs else ""
+        if "&&" in tail:
+            conjs = _split_top_level_logical(tail, "&&")
+            for c in conjs[:-1]:
+                if c:
+                    cloned.ingest_positive_cond(c)
+    elif "&&" in cond_prefix:
+        conjs = _split_top_level_logical(cond_prefix, "&&")
+        for c in conjs[:-1]:
+            if c:
+                cloned.ingest_positive_cond(c)
+    return cloned
+
+
 def _extract_left_operand(text: str, op_idx: int) -> str:
-    """Extract the operand immediately to the left of a binary operator at `op_idx`."""
+    """Extract the operand immediately to the left of a binary operator at `op_idx`, including calls/paths."""
     i = op_idx - 1
     while i >= 0 and text[i].isspace():
         i -= 1
     if i < 0:
         return ""
-    if text[i] == ")":
-        depth = 0
-        j = i
-        while j >= 0:
-            if text[j] == ")":
-                depth += 1
-            elif text[j] == "(":
-                depth -= 1
-                if depth == 0:
-                    return text[j : i + 1].strip()
-            j -= 1
-        return text[: i + 1].strip()
-    if text[i] == "]":
-        depth = 0
-        j = i
-        while j >= 0:
-            if text[j] == "]":
-                depth += 1
-            elif text[j] == "[":
-                depth -= 1
-                if depth == 0:
-                    j -= 1
-                    break
-            j -= 1
-        while j >= 0 and (text[j].isalnum() or text[j] in "_."):
-            j -= 1
-        return text[j + 1 : i + 1].strip()
     j = i
-    while j >= 0 and (text[j].isalnum() or text[j] in "_."):
-        j -= 1
+    # Walk backwards through chained `.field`, `[idx]`, `(...)`, and `Path::ident`
+    while j >= 0:
+        ch = text[j]
+        if ch == ")":
+            depth = 0
+            k = j
+            while k >= 0:
+                if text[k] == ")":
+                    depth += 1
+                elif text[k] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        j = k - 1
+                        break
+                k -= 1
+            else:
+                return text[: i + 1].strip()
+            # Include preceding callee identifier/path if attached directly (e.g. `load_u64(...)`, `slot()`)
+            if j >= 0 and (text[j].isalnum() or text[j] in "_:."):
+                continue
+            break
+        if ch == "]":
+            depth = 0
+            k = j
+            while k >= 0:
+                if text[k] == "]":
+                    depth += 1
+                elif text[k] == "[":
+                    depth -= 1
+                    if depth == 0:
+                        j = k - 1
+                        break
+                k -= 1
+            else:
+                return text[: i + 1].strip()
+            continue
+        if ch.isalnum() or ch in "_.:":
+            j -= 1
+            continue
+        break
     return text[j + 1 : i + 1].strip()
 
 
 def _extract_right_operand(text: str, op_end: int) -> str:
-    """Extract the operand immediately to the right of a binary operator ending at `op_end`."""
+    """Extract the operand immediately to the right of a binary operator ending at `op_end`, including calls/paths."""
     n = len(text)
     i = op_end
     while i < n and text[i].isspace():
         i += 1
     if i >= n:
         return ""
-    if text[i] == "(":
-        close = _find_matching(text, i, "(", ")")
-        if close != -1:
-            return text[i : close + 1].strip()
-        return text[i:].strip()
     j = i
-    while j < n and (text[j].isalnum() or text[j] in "_."):
-        j += 1
-    if j < n and text[j] == "[":
-        close = _find_matching(text, j, "[", "]")
+    if text[j] == "(":
+        close = _find_matching(text, j, "(", ")")
         if close != -1:
             j = close + 1
+        else:
+            return text[i:].strip()
+    while j < n:
+        ch = text[j]
+        if ch.isalnum() or ch in "_.:":
+            j += 1
+        elif ch == "(":
+            close = _find_matching(text, j, "(", ")")
+            if close != -1:
+                j = close + 1
+            else:
+                break
+        elif ch == "[":
+            close = _find_matching(text, j, "[", "]")
+            if close != -1:
+                j = close + 1
+            else:
+                break
+        else:
+            break
     return text[i:j].strip()
+
+
+def _extract_additive_lhs(text: str, sub_idx: int) -> str:
+    """Extract the full left-associative additive expression to the left of `-` at `sub_idx`."""
+    # Walk backwards at depth 0 across `+`, `-`, `*`, `/`, `%`, stopping at expression boundaries
+    depth = 0
+    k = sub_idx - 1
+    while k >= 0:
+        ch = text[k]
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0:
+            if ch in ",;={}<>":
+                break
+            if ch in "&|" and k > 0 and text[k - 1] == ch:
+                break
+            if ch == "!" and k + 1 < sub_idx and text[k + 1] == "=":
+                break
+            # Stop at keywords like `return`, `if`, `else`, `let`
+            if ch.isspace():
+                tail = text[:k].rstrip()
+                if re.search(r"\b(?:return|if|else|let|while)\s*$", tail):
+                    break
+        k -= 1
+    expr = text[k + 1 : sub_idx].strip()
+    # Strip any leading `return` / `let ... =` residual
+    expr = re.sub(r"^(?:return|if|else)\s+", "", expr).strip()
+    return expr
+
+
+def _extract_mul_lhs(text: str, mul_idx: int) -> str:
+    """Extract left-associative multiplicative LHS to the left of `*` (e.g. `amount / BPS` or `amount % BPS`)."""
+    lhs = _extract_left_operand(text, mul_idx)
+    if not lhs:
+        return ""
+    # Check if immediately preceded by `/` or `%` at the same precedence level
+    before_lhs_end = text.rfind(lhs, 0, mul_idx)
+    if before_lhs_end > 0:
+        p = before_lhs_end - 1
+        while p >= 0 and text[p].isspace():
+            p -= 1
+        if p >= 0 and text[p] in "/%":
+            prev_lhs = _extract_left_operand(text, p)
+            if prev_lhs:
+                return f"{prev_lhs} {text[p]} {lhs}"
+    return lhs
+
+
+def _is_pointer_stride_mul(
+    scan_line: str,
+    mul_idx: int,
+    lhs: str,
+    rhs: str,
+    consts: Dict[str, int],
+) -> bool:
+    """Return True for low-level C-ABI heap/account struct stride indexing like `CPI_INFOS + slot * 56` or `c + SEGMENTS + i * 32`.
+
+    Only inspects the immediate enclosing argument/additive expression around `mul_idx` so value
+    multiplications like `store_u64(vault + ACC_DATA, amount * 100)` are NEVER suppressed.
+    """
+    c_l = _parse_num_or_const(lhs, consts)
+    c_r = _parse_num_or_const(rhs, consts)
+    stride = c_r if c_r is not None else c_l
+    if stride is None or stride <= 0 or stride > 256:
+        return False
+
+    # Extract tight enclosing argument/expression around `mul_idx` at paren depth 0
+    depth = 0
+    left = mul_idx - 1
+    while left >= 0:
+        ch = scan_line[left]
+        if ch in ")]}":
+            depth += 1
+        elif ch in "([{":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and ch in ",;=":
+            break
+        left -= 1
+
+    depth = 0
+    right = mul_idx + 1
+    n = len(scan_line)
+    while right < n:
+        ch = scan_line[right]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and ch in ",;=":
+            break
+        right += 1
+
+    sub_expr = scan_line[left + 1 : right].strip()
+    if "+" not in sub_expr:
+        return False
+
+    # Case 1: The additive sub-expression itself adds onto a known heap/CPI/segment pointer base
+    if _HEAP_PTR_BASE_RE.search(sub_expr):
+        return True
+
+    # Case 2: The sub-expression is strictly the 1st (address) argument of `load_u*(addr)` or `store_u*(addr, val)`
+    if left >= 0 and scan_line[left] == "(":
+        before_paren = scan_line[:left].rstrip()
+        if re.search(r"\b(?:load_u(?:8|16|32|64)|store_u(?:8|16|32|64))$", before_paren):
+            return True
+
+    return False
+
+
+def _is_pointer_offset_sub(
+    scan_line: str,
+    full_lhs: str,
+    rhs: str,
+    consts: Dict[str, int],
+    fn_body: str,
+) -> bool:
+    """Return True for safe C-ABI pointer offset/length subtractions like `next_account(acc) - 8` or `at + 7 - META_DATA`."""
+    # `next_account(acc) - 8`: `next_account` always returns `((end + 7) & !7) + 8 >= 8`
+    if re.search(r"\bnext_account\s*\([^)]*\)\s*$", full_lhs):
+        c_r = _parse_num_or_const(rhs, consts)
+        if c_r is not None and 0 <= c_r <= 8:
+            return True
+    # Heap buffer length: `at + K - META_DATA` where `META_DATA` is a heap base const (>= 0x3_0000_0000)
+    # and `at` is initialized from `META_DATA` (e.g. `borsh_string(META_DATA + 1, ...)`)
+    if _HEAP_PTR_BASE_RE.fullmatch(rhs.strip()):
+        c_r = _parse_num_or_const(rhs, consts)
+        if c_r is not None and c_r >= 0x1_0000_0000:
+            # Verify `full_lhs` involves a cursor variable initialized from `rhs`
+            var_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", full_lhs)
+            if var_m:
+                cur_var = var_m.group(1)
+                if cur_var != rhs and (
+                    re.search(rf"\blet\s+(?:mut\s+)?{re.escape(cur_var)}\b[^;]*\b{re.escape(rhs)}\b", fn_body)
+                    or "+" in full_lhs
+                ):
+                    return True
+    return False
+
+
+def _has_quotient_remainder_pair(scan_line: str, num_tok: str, div_tok: str) -> bool:
+    """Return True when `A / D * M` is paired with a `+ ... A % D ... / D` remainder restoration term."""
+    nc = _canonical_atom(num_tok)
+    dc = _canonical_atom(div_tok)
+    compact = re.sub(r"\s+", "", scan_line)
+    return f"{nc}%{dc}" in compact and f"/{dc}" in compact.split(f"{nc}%{dc}", 1)[1]
+
+
+def _is_conservative_cap_guard_div_mul(scan_line: str, match_start: int, div_tok: str, mul_tok: str, consts: Dict[str, int]) -> bool:
+    """Return True for conservative upper-bound validation caps like `|| for_sale > virtual_tokens / 10 * 9`."""
+    c_div = _parse_num_or_const(div_tok, consts)
+    c_mul = _parse_num_or_const(mul_tok, consts)
+    if c_div is None or c_mul is None or c_div <= 1 or c_mul >= c_div:
+        return False
+    prefix = scan_line[:match_start].rstrip()
+    return prefix.endswith((">", ">="))
 
 
 def _check_rat004_arithmetic(
     prog: RattleProgram,
     files: Dict[str, str],
+    ir: Optional[RattleIR] = None,
 ) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
+    consts = _collect_workspace_consts(prog, ir)
+    field_bounds, offset_uppers = _collect_workspace_field_bounds(prog, ir, consts)
+    caller_param_bounds = _collect_caller_param_bounds(prog, consts)
+
     for fn in prog.functions:
-        facts = _build_fn_domain_facts(fn, prog.consts)
+        facts = _build_fn_domain_facts(
+            fn,
+            consts,
+            field_bounds=field_bounds,
+            offset_uppers=offset_uppers,
+            caller_bounds=caller_param_bounds.get(fn.name),
+        )
+        u128_vars = _collect_u128_vars(fn)
         clean_masked = _strip_contracts_from_masked_body(fn.masked_body)
         if_spans = _collect_if_branch_spans(clean_masked)
+        scoped_guards = _collect_scoped_early_guards(clean_masked)
         base_line = fn.body_start_line if fn.body_start_line > 0 else fn.line
 
         seen_subkinds: Set[Tuple[str, int]] = set()
         fn_reported_kinds: Set[str] = set()
+        # Track `bps_up` / `bps_down` variables in this function for fee-split identities
+        bps_up_vars: Dict[str, str] = {}
 
         line_offset = 0
         for rel_idx, raw_mline in enumerate(clean_masked.splitlines(keepends=True)):
@@ -1352,23 +2272,130 @@ def _check_rat004_arithmetic(
             stripped = mline.strip()
             if not stripped:
                 continue
-            # Skip `let` type/const lines with safe checked/widened math
-            if _line_has_safe_math(stripped):
-                continue
             scan_line = mline
 
-            # Track simple local `let v = expr;` bounds for subsequent lines
-            lm = re.match(r"^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*([^;]+);", scan_line)
-            if lm:
-                lvar, lexpr = lm.group(1), lm.group(2).strip()
-                u_val = facts.get_upper(lexpr)
-                if u_val is not None:
-                    facts.add_upper(lvar, u_val)
-                lo_val = facts.get_lower(lexpr)
-                if lo_val is not None:
-                    facts.add_lower(lvar, lo_val)
+            # Track local `let v = expr;` bounds and invalidate on reassignments `v = ...` in statement order
+            for stmt in scan_line.split(";"):
+                st = stmt.strip()
+                if not st:
+                    continue
+                lm = re.match(r"^(?:.*\{\s*)?let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=;]+)?=\s*(.+)$", st)
+                if lm:
+                    lvar, lexpr = lm.group(1), lm.group(2).strip()
+                    u_val = facts.get_upper(lexpr)
+                    if u_val is not None:
+                        facts.add_upper(lvar, u_val)
+                    lo_val = facts.get_lower(lexpr)
+                    if lo_val is not None:
+                        facts.add_lower(lvar, lo_val)
 
-            # 1. Div-before-mul: `(a / b) * c` or `a / b * c` (excluding remainder `(x / y) * y`)
+                    # Identity 1: `let elapsed = if now > launched { now - launched } else { 0 };`
+                    # combined with dominating `now < launched + window` -> `window >= elapsed`
+                    el_m = re.fullmatch(
+                        r"if\s+([A-Za-z_][A-Za-z0-9_]*)\s*>\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{\s*"
+                        r"\1\s*-\s*\2\s*\}\s*else\s*\{\s*0\s*\}",
+                        lexpr,
+                    )
+                    if el_m:
+                        now_v, launch_v = _canonical_atom(el_m.group(1)), _canonical_atom(el_m.group(2))
+                        for pair_hi, pair_lo in list(facts.ge_pairs):
+                            if pair_lo == now_v and "+" in pair_hi:
+                                sp = [_canonical_atom(p) for p in _split_top_level_sum(pair_hi)]
+                                if len(sp) == 2 and launch_v in sp:
+                                    win_v = sp[1] if sp[0] == launch_v else sp[0]
+                                    facts.add_ge(win_v, lvar)
+
+                    # Identity 2: `let fee = bps_up(X, rate)` / `bps_down(X, rate)` -> `X >= fee`
+                    bps_m = re.fullmatch(r"(bps_up|bps_down)\s*\((.+)\)", lexpr)
+                    if bps_m:
+                        bkind = bps_m.group(1)
+                        bargs = _split_top_level_args(bps_m.group(2))
+                        if len(bargs) == 2:
+                            base_arg, rate_arg = bargs[0].strip(), bargs[1].strip()
+                            r_hi = facts.get_upper(rate_arg)
+                            is_bounded_rate = (
+                                (r_hi is not None and r_hi <= 10_000)
+                                or bool(re.search(r"(?:\.|_)(?:bps|BPS)\b|\brate\b", rate_arg))
+                            )
+                            if is_bounded_rate:
+                                facts.add_ge(base_arg, lvar)
+                            if bkind == "bps_up":
+                                bps_up_vars[lvar] = _canonical_atom(base_arg)
+                            elif bkind == "bps_down":
+                                # `creator = bps_down(amount, CREATOR_BPS)` <= `total = bps_up(amount, rate)`
+                                for up_var, up_base in bps_up_vars.items():
+                                    if up_base == _canonical_atom(base_arg):
+                                        facts.add_ge(up_var, lvar)
+
+                    # Identity 3: `let fee = ((X as u128 * cfg.foo_bps as u128 [+ 9_999]) / 10_000) as u64` -> `X >= fee`
+                    w_bps_m = re.search(
+                        r"\(?\s*([A-Za-z_][A-Za-z0-9_]*)\s+as\s+u128\s*\*\s*([A-Za-z0-9_.]+_bps)\s+as\s+u128"
+                        r"(?:\s*\+\s*9_?999)?\s*\)?\s*/\s*10_?000",
+                        lexpr,
+                    )
+                    if w_bps_m:
+                        facts.add_ge(w_bps_m.group(1), lvar)
+
+                    # Identity 4: `let gross = mul_div(A, B, C + B)` -> `A >= gross` (since B / (C + B) <= 1)
+                    md_m = re.fullmatch(r"mul_div\s*\((.+)\)", lexpr)
+                    if md_m:
+                        margs = _split_top_level_args(md_m.group(1))
+                        if len(margs) == 3:
+                            a_arg, b_arg, den_arg = margs[0].strip(), margs[1].strip(), margs[2].strip()
+                            den_parts = [_canonical_atom(p) for p in _split_top_level_sum(den_arg)]
+                            if _canonical_atom(b_arg) in den_parts:
+                                facts.add_ge(a_arg, lvar)
+                            elif _canonical_atom(a_arg) in den_parts:
+                                facts.add_ge(b_arg, lvar)
+
+                    # Identity 5: `let out = swap_out(amt, res_in, res_out)` -> `res_out >= out`
+                    sw_m = re.fullmatch(r"swap_out\s*\((.+)\)", lexpr)
+                    if sw_m:
+                        sargs = _split_top_level_args(sw_m.group(1))
+                        if len(sargs) == 3:
+                            facts.add_ge(sargs[2].strip(), lvar)
+                    continue
+
+                # Bare reassignment `v = new_expr` / `v += ...` (including inside `if cond { v = ... }`): invalidate stale bounds
+                st_inner = st.rsplit("{", 1)[-1].strip() if "{" in st else st
+                st_inner = st_inner.rstrip("}").strip()
+                rm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*([+\-*/%&|^]|<<|>>)?=(?!=)\s*(.+)$", st_inner)
+                if rm and rm.group(1) not in ("if", "else", "while", "for", "return"):
+                    rvar, rop, rexpr = rm.group(1), rm.group(2), rm.group(3).strip()
+                    is_conditional = "{" in st
+                    new_u = facts.get_upper(rexpr) if (rop is None and not is_conditional) else None
+                    new_lo = facts.get_lower(rexpr) if (rop is None and not is_conditional) else None
+                    facts.clear_var(rvar)
+                    if new_u is not None:
+                        facts.add_upper(rvar, new_u)
+                    if new_lo is not None:
+                        facts.add_lower(rvar, new_lo)
+
+            # Identity 6 (also for bare assignment `out = (A as u128 * B as u128 / (C as u128 + B as u128)) as u64;`)
+            amm_m = re.match(
+                r"^\s*(?:let\s+(?:mut\s+)?)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+                r"\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+u128\s*\*\s*([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+u128\s*/\s*"
+                r"\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+u128\s*\+\s*([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+u128\s*\)\s*\)\s+as\s+u64\s*;",
+                scan_line,
+            )
+            if amm_m:
+                out_v, a_v, b_v, c_v, d_v = (
+                    amm_m.group(1),
+                    amm_m.group(2),
+                    amm_m.group(3),
+                    amm_m.group(4),
+                    amm_m.group(5),
+                )
+                if _canonical_atom(b_v) in (_canonical_atom(c_v), _canonical_atom(d_v)):
+                    facts.add_ge(a_v, out_v)
+                elif _canonical_atom(a_v) in (_canonical_atom(c_v), _canonical_atom(d_v)):
+                    facts.add_ge(b_v, out_v)
+
+            # Skip safe checked / widened math lines (after recording `let` facts above!)
+            if _line_has_safe_math(stripped):
+                continue
+
+            # 1. Div-before-mul: `(a / b) * c` or `a / b * c` (excluding remainder `(x / y) * y` & quotient+remainder split)
             for dm in re.finditer(
                 rf"\(\s*([^()]+?)\s*/\s*([^()]+?)\s*\)\s*\*\s*({_ATOM_RE_STR}|\d+|\([^()]+\))",
                 scan_line,
@@ -1376,7 +2403,8 @@ def _check_rat004_arithmetic(
                 divisor = _canonical_atom(dm.group(2))
                 mult = _canonical_atom(dm.group(3))
                 if divisor == mult:
-                    # Floor-multiple / remainder `x - (x / y) * y` — NOT precision loss
+                    continue
+                if _has_quotient_remainder_pair(scan_line, dm.group(1), dm.group(2)):
                     continue
                 key = ("div_before_mul", line_no)
                 if key not in seen_subkinds and "div_before_mul" not in fn_reported_kinds:
@@ -1422,6 +2450,10 @@ def _check_rat004_arithmetic(
                 mult = _canonical_atom(dm.group(3))
                 if divisor == mult:
                     continue
+                if _has_quotient_remainder_pair(scan_line, dm.group(1), dm.group(2)):
+                    continue
+                if _is_conservative_cap_guard_div_mul(scan_line, dm.start(), dm.group(2), dm.group(3), consts):
+                    continue
                 key = ("div_before_mul", line_no)
                 if key not in seen_subkinds and "div_before_mul" not in fn_reported_kinds:
                     seen_subkinds.add(key)
@@ -1458,7 +2490,9 @@ def _check_rat004_arithmetic(
                 # Skip unary minus or negative literal
                 if lhs in ("return", "if", "else", "let"):
                     continue
-                local_facts = _facts_at_body_offset(cur_line_start + idx, facts, if_spans)
+                full_lhs = _extract_additive_lhs(scan_line, idx) or lhs
+                local_facts = _facts_at_body_offset(cur_line_start + idx, facts, if_spans, scoped_guards)
+                local_facts = _ingest_short_circuit_prefix(scan_line, idx, local_facts)
 
                 # Safe Case A: `a - (a / b) * b` remainder identity (`(a/b)*b <= a`)
                 rhs_tail = scan_line[idx + 1 :].strip()
@@ -1473,41 +2507,40 @@ def _check_rat004_arithmetic(
                         continue
 
                 # Safe Case B: ceiling-division `... + d - 1` where `d >= 1` or LHS >= 1
-                if _parse_num_or_const(rhs, prog.consts) == 1:
-                    before_sub = scan_line[:idx].rstrip()
-                    if "+" in before_sub:
-                        inner_start = max(
-                            before_sub.rfind("("),
-                            before_sub.rfind(","),
-                            before_sub.rfind("{"),
-                            before_sub.rfind("="),
-                        )
-                        add_expr = before_sub[inner_start + 1 :].strip()
-                        if local_facts.is_positive(add_expr):
-                            continue
-                    if local_facts.is_positive(lhs):
+                if _parse_num_or_const(rhs, consts) == 1:
+                    if local_facts.is_positive(full_lhs) or local_facts.is_positive(lhs):
                         continue
 
-                # Safe Case C: `x + y - v` guarded by `x + y > v` / `x + y >= v`
-                before_sub = scan_line[:idx].rstrip()
-                inner_start = max(
-                    before_sub.rfind("("),
-                    before_sub.rfind(","),
-                    before_sub.rfind("{"),
-                    before_sub.rfind("="),
-                )
-                full_lhs = before_sub[inner_start + 1 :].strip()
-                if full_lhs and local_facts.is_ge(full_lhs, rhs):
-                    continue
-                if local_facts.is_ge(lhs, rhs):
+                # Safe Case C: full left-associative additive LHS `x + y - v` or `lhs - rhs` guarded
+                if local_facts.is_ge(full_lhs, rhs) or local_facts.is_ge(lhs, rhs):
                     continue
 
-                # Safe Case D: constant - constant where C1 >= C2
-                c_l = _parse_num_or_const(lhs, prog.consts)
-                c_r = _parse_num_or_const(rhs, prog.consts)
+                # Safe Case D: inline `x - bps_up(x, FEE_BPS)` / `x - bps_down(x, cfg.fee_bps)`
+                inline_bps = re.fullmatch(r"(?:bps_up|bps_down)\s*\((.+)\)", rhs)
+                if inline_bps:
+                    ibargs = _split_top_level_args(inline_bps.group(1))
+                    if len(ibargs) == 2 and _canonical_atom(ibargs[0]) == _canonical_atom(lhs):
+                        r_hi = local_facts.get_upper(ibargs[1].strip())
+                        if (r_hi is not None and r_hi <= 10_000) or re.search(
+                            r"(?:\.|_)(?:bps|BPS)\b", ibargs[1]
+                        ):
+                            continue
+
+                # Safe Case E: low-level C-ABI pointer offset/length math (`next_account(acc) - 8`, `at + 7 - META_DATA`)
+                if _is_pointer_offset_sub(scan_line, full_lhs, rhs, consts, fn.masked_body):
+                    continue
+
+                # Safe Case F: constant - constant where C1 >= C2
+                c_l = _parse_num_or_const(full_lhs, consts)
+                c_r = _parse_num_or_const(rhs, consts)
                 if c_l is not None and c_r is not None and c_l >= c_r:
                     continue
 
+                disp_lhs = (
+                    full_lhs
+                    if (full_lhs != lhs and ("+" in full_lhs or "-" in full_lhs) and len(full_lhs) <= 48)
+                    else lhs
+                )
                 key = ("underflow", line_no)
                 if key not in seen_subkinds and "underflow" not in fn_reported_kinds:
                     seen_subkinds.add(key)
@@ -1517,25 +2550,25 @@ def _check_rat004_arithmetic(
                         AuditFinding(
                             id="",
                             rule_id="RAT-004",
-                            title=f"Unchecked unsigned subtraction `{lhs} - {rhs}` can underflow in `{fn.name}`",
+                            title=f"Unchecked unsigned subtraction `{disp_lhs} - {rhs}` can underflow in `{fn.name}`",
                             severity=sev,
                             category="Arithmetic / Integer Underflow",
                             confidence="high",
                             source="static_analyzer",
                             summary=(
-                                f"Subtraction `{lhs} - {rhs}` at line {line_no} lacks a dominating "
-                                f"`{rhs} <= {lhs}` guard or `checked_sub`."
+                                f"Subtraction `{disp_lhs} - {rhs}` at line {line_no} lacks a dominating "
+                                f"`{rhs} <= {disp_lhs}` guard or `checked_sub`."
                             ),
                             root_cause=(
                                 "Unsigned fixed-width subtraction wraps modulo 2^64 (or panics) when the "
                                 "subtrahend exceeds the minuend."
                             ),
                             attack_scenario=(
-                                f"Supplying `{rhs} > {lhs}` triggers unsigned wraparound (near `u64::MAX`) "
+                                f"Supplying `{rhs} > {disp_lhs}` triggers unsigned wraparound (near `u64::MAX`) "
                                 f"or unexpected sBPF trap."
                             ),
                             recommendation=(
-                                f"Enforce `{rhs} <= {lhs}` via an explicit domain guard / `requires` clause "
+                                f"Enforce `{rhs} <= {disp_lhs}` via an explicit domain guard / `requires` clause "
                                 f"or use `checked_sub` / `saturating_sub`."
                             ),
                             fv_recommendation="verify_in_lean",
@@ -1551,7 +2584,8 @@ def _check_rat004_arithmetic(
                 rhs = _extract_right_operand(scan_line, idx + 1)
                 if not rhs:
                     continue
-                local_facts = _facts_at_body_offset(cur_line_start + idx, facts, if_spans)
+                local_facts = _facts_at_body_offset(cur_line_start + idx, facts, if_spans, scoped_guards)
+                local_facts = _ingest_short_circuit_prefix(scan_line, idx, local_facts)
                 if local_facts.is_positive(rhs):
                     continue
                 key = ("div_zero", line_no)
@@ -1583,7 +2617,7 @@ def _check_rat004_arithmetic(
             # 4. Unguarded fixed-width multiplication overflow (`x * y`)
             for mm in re.finditer(r"(?<![*/])(\*)(?![*=])", scan_line):
                 idx = mm.start()
-                lhs = _extract_left_operand(scan_line, idx)
+                lhs = _extract_mul_lhs(scan_line, idx)
                 rhs = _extract_right_operand(scan_line, idx + 1)
                 if not lhs or not rhs:
                     continue
@@ -1592,14 +2626,24 @@ def _check_rat004_arithmetic(
                     continue
                 if idx > 0 and scan_line[:idx].rstrip().endswith(("(", ",", "=", "{", "!", "&", "|", "+", "-")):
                     continue
-                local_facts = _facts_at_body_offset(cur_line_start + idx, facts, if_spans)
+                # Skip multiplications already widened to `u128` via `u128` operands or `u128` target
+                if lhs in u128_vars or rhs in u128_vars:
+                    continue
+                assign_m = re.match(r"^\s*(?:let\s+(?:mut\s+)?)?([A-Za-z_][A-Za-z0-9_]*)\s*=", scan_line)
+                if assign_m and assign_m.group(1) in u128_vars:
+                    continue
+                # Skip low-level C-ABI heap/account struct stride indexing (`CPI_INFOS + slot * 56`, `c + SEGMENTS + i * 32`)
+                if _is_pointer_stride_mul(scan_line, idx, lhs, rhs, consts):
+                    continue
+                local_facts = _facts_at_body_offset(cur_line_start + idx, facts, if_spans, scoped_guards)
+                local_facts = _ingest_short_circuit_prefix(scan_line, idx, local_facts)
                 u_l = local_facts.get_upper(lhs)
                 u_r = local_facts.get_upper(rhs)
                 if u_l is not None and u_r is not None and u_l * u_r <= _U64_MAX:
                     continue
                 # If multiplying by 0 or 1, never overflows
-                c_l = _parse_num_or_const(lhs, prog.consts)
-                c_r = _parse_num_or_const(rhs, prog.consts)
+                c_l = _parse_num_or_const(lhs, consts)
+                c_r = _parse_num_or_const(rhs, consts)
                 if c_l in (0, 1) or c_r in (0, 1):
                     continue
                 key = ("mul_overflow", line_no)
@@ -1791,11 +2835,157 @@ def _check_rat005_escapes_and_drift(
 # ---------------------------------------------------------------------------
 
 
+def _extract_loop_body_at_line(fn: RattleFn, lline: int) -> str:
+    """Locate the masked loop body `{ ... }` for the loop starting at `lline` inside `fn.masked_body`."""
+    base_line = fn.body_start_line if fn.body_start_line > 0 else fn.line
+    rel_line = max(0, lline - base_line)
+    lines = fn.masked_body.splitlines(keepends=True)
+    offset = sum(len(lines[i]) for i in range(min(rel_line, len(lines))))
+    brace_idx = fn.masked_body.find("{", offset)
+    if brace_idx == -1:
+        return ""
+    close_idx = _find_matching(fn.masked_body, brace_idx, "{", "}")
+    if close_idx == -1:
+        return fn.masked_body[brace_idx + 1 :]
+    return fn.masked_body[brace_idx + 1 : close_idx]
+
+
+def _is_var_clamped_in_fn(var: str, fn: RattleFn, consts: Dict[str, int], facts: _DomainFacts) -> bool:
+    """Return True if `var` has a small upper bound (<= 4096) via facts, clamping, or small expected check."""
+    u = facts.get_upper(var)
+    if u is not None and u <= 4096:
+        return True
+    v = re.escape(var)
+    # Clamping: `if var > CONST { var = CONST; }` or `if var >= CONST { var = CONST; }`
+    for m in re.finditer(
+        rf"\bif\s+\(?\s*{v}\s*(?:>|>=)\s*([0-9_]+|[A-Za-z_][A-Za-z0-9_]*)\s*\)?\s*\{{\s*{v}\s*=\s*([0-9_]+|[A-Za-z_][A-Za-z0-9_]*)\s*;\s*\}}",
+        fn.masked_body,
+    ):
+        c1 = _parse_num_or_const(m.group(1), consts)
+        c2 = _parse_num_or_const(m.group(2), consts)
+        if c1 is not None and c2 is not None and max(c1, c2) <= 4096:
+            return True
+    # Clamping via `.min(CONST)`
+    for m in re.finditer(rf"\b{v}\s*=\s*{v}\.min\s*\(\s*([0-9_]+|[A-Za-z_][A-Za-z0-9_]*)\s*\)", fn.masked_body):
+        c = _parse_num_or_const(m.group(1), consts)
+        if c is not None and c <= 4096:
+            return True
+    # Guarded equality `if var != expected { return ...; }` where `expected` starts at small constant <= 1024
+    for m in re.finditer(
+        rf"\bif\s+{v}\s*!=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{{\s*return\b",
+        fn.masked_body,
+    ):
+        exp_var = m.group(1)
+        im = re.search(
+            rf"\blet\s+(?:mut\s+)?{re.escape(exp_var)}\s*(?::[^=;]+)?=\s*([0-9_]+|[A-Za-z_][A-Za-z0-9_]*)\s*;",
+            fn.masked_body,
+        )
+        if im:
+            c = _parse_num_or_const(im.group(1), consts)
+            if c is not None and c <= 1024:
+                return True
+    return False
+
+
+def _is_loop_effectively_bounded(
+    fn: RattleFn,
+    lline: int,
+    lhdr: str,
+    is_bounded: bool,
+    consts: Dict[str, int],
+    facts: _DomainFacts,
+    field_bounds: Dict[str, Tuple[Optional[int], Optional[int]]],
+) -> bool:
+    """Return True if a loop is statically bounded, explicitly clamped, a Solana account walker, or convergent isqrt."""
+    if is_bounded:
+        return True
+    hdr = lhdr.strip()
+    if not hdr.startswith("while"):
+        return False
+    cond = _strip_outer_parens(hdr[5:].strip())
+    loop_body = _extract_loop_body_at_line(fn, lline)
+
+    # 1. Solana serialized account-input buffer walker:
+    #    walks via `next_account(...)` or `account(input, i)` bounded by tx account count
+    if re.search(r"\bnext_account\s*\(", loop_body):
+        if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*(?:\+=\s*1|=\s*[A-Za-z_][A-Za-z0-9_]*\s*\+\s*1)\b", loop_body):
+            return True
+    if re.search(r"\baccount\s*\(\s*input\s*,", loop_body):
+        if re.search(r"\bload_u64\s*\(\s*input\s*\)", fn.masked_body):
+            return True
+
+    # 2. Compound `while` condition with a bounded/clamped loop counter conjunct:
+    #    e.g. `while bits < 128 && (n >> bits) > 0`, `while k < steps && rate > end`,
+    #         `while i + 1 < n && s > ...`, `while i < n` (caller/field/clamped bounded)
+    for conj in _split_top_level_logical(_normalize_unicode_ops(cond), "&&"):
+        cmp_parts = _split_top_level_cmp(conj)
+        if not cmp_parts:
+            continue
+        lhs, op, rhs = cmp_parts
+        if op not in ("<", "<="):
+            continue
+        # Handle `i < bound` or `i + 1 < bound`
+        vm = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?:\s*\+\s*[0-9_]+)?", lhs.strip())
+        if not vm:
+            continue
+        ivar = vm.group(1)
+        has_inc = bool(
+            re.search(
+                rf"\b{re.escape(ivar)}\s*(?:\+=\s*[1-9]|=\s*{re.escape(ivar)}\s*\+\s*[1-9])",
+                loop_body,
+            )
+        )
+        if not has_inc:
+            continue
+        rhs_s = rhs.strip()
+        c_hi = _parse_num_or_const(rhs_s, consts)
+        if c_hi is not None and c_hi <= 4096:
+            return True
+        if _is_var_clamped_in_fn(rhs_s, fn, consts, facts):
+            return True
+
+    # 3. Decreasing loop initialized from a workspace-bounded field (`let mut i = Config::at(c).segment_count - 1; ... i -= 1;`)
+    dec_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:-=\s*1|=\s*\1\s*-\s*1)\b", loop_body)
+    if dec_m:
+        dvar = dec_m.group(1)
+        init_m = re.search(
+            rf"\blet\s+mut\s+{re.escape(dvar)}\s*(?::[^=;]+)?=\s*([^;]+);",
+            fn.masked_body,
+        )
+        if init_m:
+            init_expr = init_m.group(1).strip()
+            u_init = facts.get_upper(init_expr)
+            if u_init is not None and u_init <= 4096:
+                return True
+            fld_m = re.search(r"\.([A-Za-z_][A-Za-z0-9_]*)\b", init_expr)
+            if fld_m and fld_m.group(1) in field_bounds:
+                _, fhi = field_bounds[fld_m.group(1)]
+                if fhi is not None and fhi <= 4096:
+                    return True
+
+    # 4. Convergent Newton-Raphson integer square root (`while y < x { x = y; y = (x + n / x) / 2; }`)
+    nw_m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*<\s*([A-Za-z_][A-Za-z0-9_]*)", cond)
+    if nw_m:
+        yvar, xvar = nw_m.group(1), nw_m.group(2)
+        if re.search(rf"\b{re.escape(xvar)}\s*=\s*{re.escape(yvar)}\s*;", loop_body) and re.search(
+            rf"\b{re.escape(yvar)}\s*=\s*\(\s*{re.escape(xvar)}\s*\+[^)]*/\s*{re.escape(xvar)}\s*\)\s*/\s*2\b",
+            loop_body,
+        ):
+            return True
+
+    return False
+
+
 def _check_rat006_unsafe_loops_stack(
     prog: RattleProgram,
     files: Dict[str, str],
+    ir: Optional[RattleIR] = None,
 ) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
+    consts = _collect_workspace_consts(prog, ir)
+    field_bounds, offset_uppers = _collect_workspace_field_bounds(prog, ir, consts)
+    caller_param_bounds = _collect_caller_param_bounds(prog, consts)
+
     for fn in prog.functions:
         # 1. `unsafe fn` or `unsafe { ... }` blocks
         if fn.is_unsafe:
@@ -1861,8 +3051,19 @@ def _check_rat006_unsafe_loops_stack(
             )
 
         # 2. Unbounded loops
+        fn_facts: Optional[_DomainFacts] = None
         for lline, lhdr, is_bounded in fn.loops:
             if is_bounded:
+                continue
+            if fn_facts is None:
+                fn_facts = _build_fn_domain_facts(
+                    fn,
+                    consts,
+                    field_bounds=field_bounds,
+                    offset_uppers=offset_uppers,
+                    caller_bounds=caller_param_bounds.get(fn.name),
+                )
+            if _is_loop_effectively_bounded(fn, lline, lhdr, is_bounded, consts, fn_facts, field_bounds):
                 continue
             findings.append(
                 AuditFinding(
@@ -1938,11 +3139,35 @@ def _check_rat006_unsafe_loops_stack(
 # ---------------------------------------------------------------------------
 
 
+def _fn_has_direct_slippage_guard(fn: RattleFn) -> bool:
+    blob = "\n".join([fn.masked_body, fn.raw_params] + [c.expr for c in fn.contracts])
+    norm = _normalize_unicode_ops(blob)
+    if re.search(
+        r"\b(?:min_out|min_amount_out|min_received|min_payout)\b\s*(?:<=|<|>|>=)"
+        r"|(?:<=|<|>|>=)\s*\b(?:min_out|min_amount_out|min_received|min_payout)\b",
+        norm,
+        re.IGNORECASE,
+    ):
+        return True
+    # Explicit slippage error return / require (e.g. `if tokens < b { return SLIPPAGE; }`, `ERR_SLIPPAGE`)
+    if re.search(
+        r"\breturn\s+(?:Err\s*\(\s*)?[A-Za-z0-9_:]*SLIPPAGE[A-Za-z0-9_]*\b"
+        r"|\b(?:require|assert|ensure)!?\s*\([^;]*SLIPPAGE",
+        norm,
+        re.IGNORECASE,
+    ) and re.search(r"(?:<=|<|>|>=)", norm):
+        return True
+    return False
+
+
 def _check_rat007_economic_protocols(
     prog: RattleProgram,
     files: Dict[str, str],
 ) -> List[AuditFinding]:
     findings: List[AuditFinding] = []
+    fn_by_name = {fn.name: fn for fn in prog.functions}
+    direct_slippage = {fn.name: _fn_has_direct_slippage_guard(fn) for fn in prog.functions}
+
     for fn in prog.functions:
         blob = "\n".join([fn.masked_body, fn.raw_params] + [c.expr for c in fn.contracts])
         norm = _normalize_unicode_ops(blob)
@@ -2047,13 +3272,13 @@ def _check_rat007_economic_protocols(
             )
         )
         if has_min_out_param or is_protocol_swap:
-            has_slippage_guard = bool(
-                re.search(
-                    r"\b(?:min_out|min_amount_out|min_received|min_payout)\b\s*(?:<=|<|>|>=)|(?:<=|<|>|>=)\s*\b(?:min_out|min_amount_out|min_received|min_payout)\b",
-                    norm,
-                    re.IGNORECASE,
-                )
-            )
+            has_slippage_guard = direct_slippage.get(fn.name, False)
+            if not has_slippage_guard:
+                # 1-hop intra-file delegation (e.g. `trade` -> `trade_core`)
+                for cname in _extract_called_fn_names(fn.masked_body):
+                    if cname != fn.name and cname in fn_by_name and direct_slippage.get(cname, False):
+                        has_slippage_guard = True
+                        break
             if not has_slippage_guard:
                 findings.append(
                     AuditFinding(
@@ -2336,26 +3561,46 @@ def _check_rat008_vacuous_preconditions(
             elif _strip_outer_parens(norm).lower() == "false":
                 req_conjuncts.append("false")
 
-        # Also collect fallthrough conjuncts from early-return domain guards & `ASSERT:` guards
-        guard_conjuncts: List[str] = []
-        for _, g in fn.domain_guards:
-            if g.startswith("ASSERT:"):
-                norm = _normalize_unicode_ops(g[7:])
-                if "||" not in norm:
-                    guard_conjuncts.extend(_split_top_level_logical(norm, "&&"))
-            else:
-                guard_conjuncts.extend(_negate_guard_to_conjuncts(g))
-
         reason = _find_contradiction_in_conjuncts(req_conjuncts, unsigned_vars, prog.consts)
         ev_line = req_contracts[0].line if req_contracts else fn.line
         source_kind = "precondition (`requires`)"
 
-        if reason is None and guard_conjuncts:
-            combined = req_conjuncts + guard_conjuncts
-            reason = _find_contradiction_in_conjuncts(combined, unsigned_vars, prog.consts)
-            if reason is not None:
-                ev_line = fn.domain_guards[0][0]
-                source_kind = "domain guard / precondition"
+        # Check individual conjunctive `if <cond>` guards for self-contradiction
+        # (e.g. `if count == 9 && count == 10 { return 1; }` -> contradiction;
+        #  `if count != 9 && count != 10 && count != 11 { return ...; }` -> satisfiable allowlist!)
+        if reason is None:
+            for gline, g in fn.domain_guards:
+                raw_g = g[7:] if g.startswith("ASSERT:") else g
+                norm = _normalize_unicode_ops(raw_g)
+                if "||" not in norm and "&&" in norm:
+                    g_conjs = _split_top_level_logical(norm, "&&")
+                    sub_reason = _find_contradiction_in_conjuncts(g_conjs, unsigned_vars, prog.consts)
+                    if sub_reason is not None:
+                        reason = sub_reason
+                        ev_line = gline
+                        source_kind = "domain guard / precondition"
+                        break
+
+        # Combine fallthroughs ONLY across unconditional top-level early-return guards (depth 0, not `else if`)
+        # and `ASSERT:` guards so mutually exclusive nested `if` / `else if` branches never collide.
+        if reason is None:
+            base_line = fn.body_start_line if fn.body_start_line > 0 else fn.line
+            top_guards = _extract_top_level_early_guards(fn.masked_body, base_line)
+            guard_conjuncts: List[str] = []
+            first_guard_line = top_guards[0][0] if top_guards else (fn.domain_guards[0][0] if fn.domain_guards else fn.line)
+            for _, g in top_guards:
+                guard_conjuncts.extend(_negate_guard_to_conjuncts(g))
+            for _, g in fn.domain_guards:
+                if g.startswith("ASSERT:"):
+                    norm = _normalize_unicode_ops(g[7:])
+                    if "||" not in norm:
+                        guard_conjuncts.extend(_split_top_level_logical(norm, "&&"))
+            if guard_conjuncts:
+                combined = req_conjuncts + guard_conjuncts
+                reason = _find_contradiction_in_conjuncts(combined, unsigned_vars, prog.consts)
+                if reason is not None:
+                    ev_line = first_guard_line
+                    source_kind = "domain guard / precondition"
 
         if reason is not None:
             is_high = fn.is_total or any(c.kind == "ensures" for c in fn.contracts)
@@ -2410,10 +3655,10 @@ def run_rattle_detectors(
 
     for prog in ir.programs:
         findings.extend(_check_rat001_contracts(prog, ir, rattle_files))
-        findings.extend(_check_rat002_extern_boundaries(prog, rattle_files))
+        findings.extend(_check_rat002_extern_boundaries(prog, rattle_files, ir=ir))
         findings.extend(_check_rat003_sentinel_and_tag(prog, rattle_files))
-        findings.extend(_check_rat004_arithmetic(prog, rattle_files))
-        findings.extend(_check_rat006_unsafe_loops_stack(prog, rattle_files))
+        findings.extend(_check_rat004_arithmetic(prog, rattle_files, ir=ir))
+        findings.extend(_check_rat006_unsafe_loops_stack(prog, rattle_files, ir=ir))
         findings.extend(_check_rat007_economic_protocols(prog, rattle_files))
         findings.extend(_check_rat008_vacuous_preconditions(prog, rattle_files))
 

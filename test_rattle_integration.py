@@ -90,6 +90,7 @@ from leancat.verify import (  # noqa: E402
 CLI_SCRIPT = ROOT / "leancat_cli.py"
 RATTLE_EVALS = ROOT / "evals/solana/rattle"
 REAL_RATTLE_CORPUS_DIR = Path("/tmp/rootbit-inspect/compare/rattle")
+RATTLE_LAUNCHPAD_CORPUS_DIR = Path("/tmp/rattle-launchpad-inspect")
 
 RATTLE_PAIRED_CASES = [
     ("rat-dropped-contract-vuln", {"RAT-001"}),
@@ -1317,6 +1318,585 @@ class TestRattleCliReportsCiConsoleDoctorMcp(unittest.TestCase):
             )
             self.assertIn("RAT-005", md)
             self.assertEqual(sarif["version"], "2.1.0")
+
+
+class TestRattleSvmRealWorldCalibration(unittest.TestCase):
+    """5. Paired real-world `rattle-svm` idioms (safe vs vulnerable) calibrated on Rattle-Launchpad."""
+
+    @staticmethod
+    def _rules_for(src: str, relpath: str = "src/main.rt") -> set:
+        ir = parse_rattle_ir({relpath: src})
+        findings = run_rattle_detectors(ir, {relpath: src})
+        return {f.rule_id for f in findings}
+
+    @staticmethod
+    def _findings_for(src: str, relpath: str = "src/main.rt") -> List[Any]:
+        ir = parse_rattle_ir({relpath: src})
+        return run_rattle_detectors(ir, {relpath: src})
+
+    def test_rat008_allowlist_inequality_chain_safe_vs_contradiction_vuln(self):
+        # SAFE: chained `!=` allowlist (`count ∉ {9, 10, 11}`) + nested branch allowlist guard
+        safe_allowlist = (
+            "use sol::*;\n"
+            "const WRONG_ACCOUNT_COUNT: u64 = 2;\n"
+            "const REFERRER_NOT_ALLOWED: u64 = 31;\n"
+            "fn trade_counts(count: u64, referrer: u64, allowlist: bool) -> u64 {\n"
+            "    if count != 9 && count != 10 && count != 11 {\n"
+            "        return WRONG_ACCOUNT_COUNT;\n"
+            "    }\n"
+            "    if referrer != 0 && allowlist {\n"
+            "        if count != 11 {\n"
+            "            return REFERRER_NOT_ALLOWED;\n"
+            "        }\n"
+            "    } else if count == 11 {\n"
+            "        return WRONG_ACCOUNT_COUNT;\n"
+            "    }\n"
+            "    0\n"
+            "}\n"
+        )
+        safe_findings = self._findings_for(safe_allowlist)
+        self.assertNotIn(
+            "RAT-008",
+            {f.rule_id for f in safe_findings},
+            f"Unexpected RAT-008 FP on safe `!=` allowlist chain: {safe_findings}",
+        )
+
+        # SAFE: `requires` with chained `!=` exclusions is satisfiable
+        safe_req = (
+            "#![dialect(Rust)]\n"
+            "pub fn allow_nonzero(count: u64) -> u64\n"
+            "requires { count != 9 && count != 10 && count != 11 }\n"
+            "{ count }\n"
+        )
+        self.assertNotIn("RAT-008", self._rules_for(safe_req))
+
+        # VULN: contradictory equalities & contradictory range bounds MUST still trigger RAT-008
+        vuln_variants = [
+            (
+                "contradictory_if_eq",
+                (
+                    "fn bad_counts(count: u64) -> u64 {\n"
+                    "    if count == 9 && count == 10 {\n"
+                    "        return 1;\n"
+                    "    }\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "contradictory_requires_eq",
+                (
+                    "#![dialect(Rust)]\n"
+                    "pub fn bad_req_eq(count: u64) -> u64\n"
+                    "requires { count == 9 && count == 10 }\n"
+                    "{ count }\n"
+                ),
+            ),
+            (
+                "contradictory_requires_bounds",
+                (
+                    "#![dialect(Rust)]\n"
+                    "pub fn bad_req_bounds(x: u64) -> u64\n"
+                    "requires { x > 10 && x < 5 }\n"
+                    "{ x }\n"
+                ),
+            ),
+        ]
+        for label, src in vuln_variants:
+            with self.subTest(variant=label):
+                findings = self._findings_for(src)
+                self.assertIn(
+                    "RAT-008",
+                    {f.rule_id for f in findings},
+                    f"Expected RAT-008 on {label}, got: {findings}",
+                )
+
+    def test_rat007_slippage_error_return_guard_safe_vs_unguarded_swap_vuln(self):
+        # SAFE: `rattle-svm` `trade_core` enforcing slippage via `return SLIPPAGE;`
+        safe_trade = (
+            "use sol::*;\n"
+            "const SLIPPAGE: u64 = 13;\n"
+            "const CALL_FAILED: u64 = 23;\n"
+            "fn trade_core(a: u64, b: u64, reserve_in: u64, reserve_out: u64, token: u64, vault: u64, trader: u64) -> u64 {\n"
+            "    if a == 0 || reserve_in == 0 || reserve_out == 0 { return 1; }\n"
+            "    let tokens = ((a as u128 * reserve_out as u128) / (reserve_in as u128 + a as u128)) as u64;\n"
+            "    if tokens < b {\n"
+            "        return SLIPPAGE;\n"
+            "    }\n"
+            "    if token_transfer(token, vault, trader, tokens) != 0 {\n"
+            "        return CALL_FAILED;\n"
+            "    }\n"
+            "    0\n"
+            "}\n"
+        )
+        safe_findings = self._findings_for(safe_trade)
+        self.assertNotIn(
+            "RAT-007",
+            {f.rule_id for f in safe_findings},
+            f"Unexpected RAT-007 FP on SLIPPAGE error-return guard: {safe_findings}",
+        )
+
+        # VULN: `swap_exact_in` performing a transfer/swap with NO slippage check MUST still trigger RAT-007
+        vuln_swap = (
+            "use sol::*;\n"
+            "pub fn swap_exact_in(amount_in: u64, reserve_in: u64, reserve_out: u64, pool_vault: &mut AccountInfo) -> u64 {\n"
+            "    if amount_in == 0 || amount_in > 1000000 { return 0; }\n"
+            "    if reserve_in == 0 || reserve_in > 1000000 || reserve_out > 1000000 { return 0; }\n"
+            "    let out = (amount_in * reserve_out) / (reserve_in + amount_in);\n"
+            "    sol_transfer(pool_vault, out);\n"
+            "    out\n"
+            "}\n"
+        )
+        vuln_findings = self._findings_for(vuln_swap)
+        self.assertIn(
+            "RAT-007",
+            {f.rule_id for f in vuln_findings},
+            f"Expected RAT-007 on unguarded swap_exact_in, got: {vuln_findings}",
+        )
+
+    def test_rat004_rattle_svm_arithmetic_idioms_safe_vs_real_bugs_vuln(self):
+        safe_cases = [
+            (
+                "left_associative_pointer_len",
+                (
+                    "use sol::*;\n"
+                    "const META_DATA: u64 = 0x3_0000_0800;\n"
+                    "fn metadata_len(at: u64) -> u64 {\n"
+                    "    let len = at + 7 - META_DATA;\n"
+                    "    len\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "masked_32bit_mul_hi",
+                (
+                    "const LOW_32: u64 = 0xffff_ffff;\n"
+                    "fn mul_hi(a: u64, b: u64) -> u64 {\n"
+                    "    let a0 = a & LOW_32;\n"
+                    "    let a1 = a >> 32;\n"
+                    "    let b0 = b & LOW_32;\n"
+                    "    let b1 = b >> 32;\n"
+                    "    let p00 = a0 * b0;\n"
+                    "    let p01 = a0 * b1;\n"
+                    "    let p10 = a1 * b0;\n"
+                    "    let p11 = a1 * b1;\n"
+                    "    let mid = (p00 >> 32) + (p01 & LOW_32) + (p10 & LOW_32);\n"
+                    "    p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "quotient_remainder_bps_math",
+                (
+                    "const BPS: u64 = 10_000;\n"
+                    "fn bps_up(amount: u64, bps: u64) -> u64\n"
+                    "    requires { bps <= 10000 }\n"
+                    "{\n"
+                    "    amount / BPS * bps + (amount % BPS * bps + BPS - 1) / BPS\n"
+                    "}\n"
+                    "fn bps_down(amount: u64, bps: u64) -> u64\n"
+                    "    requires { bps <= 10000 }\n"
+                    "{\n"
+                    "    amount / BPS * bps + amount % BPS * bps / BPS\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "c_abi_heap_stride_and_pointer_offset",
+                (
+                    "use sol::*;\n"
+                    "const HEAP: u64 = 0x3_0000_0000;\n"
+                    "const CPI_INFOS: u64 = HEAP + 448;\n"
+                    "const ACC_KEY: u64 = 8;\n"
+                    "fn cpi_info(slot: u64, acc: u64) {\n"
+                    "    let at = CPI_INFOS + slot * 56;\n"
+                    "    store_u64(at, acc + ACC_KEY);\n"
+                    "    store_u64(at + 40, load_u64(next_account(acc) - 8));\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "guarded_subtraction",
+                (
+                    "const BAD_PARAMS: u64 = 18;\n"
+                    "fn sell_tokens(sold: u64, a: u64) -> u64 {\n"
+                    "    if a > sold {\n"
+                    "        return BAD_PARAMS;\n"
+                    "    }\n"
+                    "    let new_sold = sold - a;\n"
+                    "    new_sold\n"
+                    "}\n"
+                ),
+            ),
+        ]
+        for label, src in safe_cases:
+            with self.subTest(safe_case=label):
+                findings = self._findings_for(src)
+                rat004 = [f for f in findings if f.rule_id == "RAT-004"]
+                self.assertEqual(rat004, [], f"Unexpected RAT-004 FP on {label}: {rat004}")
+
+        vuln_cases = [
+            (
+                "plain_div_before_mul",
+                (
+                    "pub fn reward_share(amount: u64, total: u64, reward: u64) -> u64 {\n"
+                    "    if total == 0 { return 0; }\n"
+                    "    (amount / total) * reward\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "unchecked_accounting_mul",
+                (
+                    "pub fn calc_notional(amount: u64, price: u64) -> u64 {\n"
+                    "    amount * price\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "unguarded_balance_sub",
+                (
+                    "pub fn withdraw_balance(balance: u64, withdraw: u64) -> u64 {\n"
+                    "    balance - withdraw\n"
+                    "}\n"
+                ),
+            ),
+        ]
+        for label, src in vuln_cases:
+            with self.subTest(vuln_case=label):
+                findings = self._findings_for(src)
+                self.assertIn(
+                    "RAT-004",
+                    {f.rule_id for f in findings},
+                    f"Expected RAT-004 on {label}, got: {findings}",
+                )
+
+    def test_rat002_rattle_svm_helpers_and_dispatched_entrypoint_safe_vs_unguarded_vuln(self):
+        # SAFE: pure math helper (`mul_div` calling `sol::abort`), low-level `cpi_call` helper,
+        # and `#[entrypoint]` checking accounts & dispatching to a handler checking `signer` + `owner`
+        safe_program = (
+            "use sol::*;\n"
+            "const HEAP: u64 = 0x3_0000_0000;\n"
+            "const CPI_IX: u64 = HEAP;\n"
+            "const CPI_METAS: u64 = HEAP + 64;\n"
+            "const CPI_INFOS: u64 = HEAP + 448;\n"
+            "const CPI_DATA: u64 = HEAP + 1792;\n"
+            "const CPI_SEEDS: u64 = HEAP + 2304;\n"
+            "const CPI_SIGNERS: u64 = HEAP + 2432;\n"
+            "const ACC_IS_SIGNER: u64 = 1;\n"
+            "const ACC_OWNER: u64 = 40;\n"
+            "const WRONG_ACCOUNT_COUNT: u64 = 2;\n"
+            "const NOT_OWNED: u64 = 4;\n"
+            "const NOT_SIGNER: u64 = 5;\n"
+            "\n"
+            "fn signer(at: u64) -> bool { load_u8(at + ACC_IS_SIGNER) != 0 }\n"
+            "fn mul_div(a: u64, b: u64, c: u64) -> u64 {\n"
+            "    if c == 0 {\n"
+            "        sol::abort();\n"
+            "    }\n"
+            "    ((a as u128 * b as u128) / c as u128) as u64\n"
+            "}\n"
+            "fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {\n"
+            "    store_u64(CPI_IX, program);\n"
+            "    store_u64(CPI_IX + 8, CPI_METAS);\n"
+            "    store_u64(CPI_IX + 16, n_metas);\n"
+            "    store_u64(CPI_IX + 24, CPI_DATA);\n"
+            "    store_u64(CPI_IX + 32, data_len);\n"
+            "    if n_seeds == 0 {\n"
+            "        return invoke_signed(CPI_IX, CPI_INFOS, n_infos, 0, 0);\n"
+            "    }\n"
+            "    store_u64(CPI_SIGNERS, CPI_SEEDS);\n"
+            "    store_u64(CPI_SIGNERS + 8, n_seeds);\n"
+            "    invoke_signed(CPI_IX, CPI_INFOS, n_infos, CPI_SIGNERS, 1)\n"
+            "}\n"
+            "fn handle_buy(input: u64, program_id: u64) -> u64 {\n"
+            "    let curve = account(input, 0);\n"
+            "    let trader = account(input, 1);\n"
+            "    if !key_eq(curve + ACC_OWNER, program_id) { return NOT_OWNED; }\n"
+            "    if !signer(trader) { return NOT_SIGNER; }\n"
+            "    0\n"
+            "}\n"
+            "#[entrypoint]\n"
+            "fn entrypoint(input: u64) -> u64 {\n"
+            "    let n = load_u64(input);\n"
+            "    if n == 0 || n > 9 { return WRONG_ACCOUNT_COUNT; }\n"
+            "    let e = check_accounts(input, n);\n"
+            "    if e != 0 { return e; }\n"
+            "    let program_id = program_id_at(input);\n"
+            "    handle_buy(input, program_id)\n"
+            "}\n"
+        )
+        safe_findings = self._findings_for(safe_program)
+        rat002_safe = [f for f in safe_findings if f.rule_id == "RAT-002"]
+        self.assertEqual(
+            rat002_safe,
+            [],
+            f"Unexpected RAT-002 FP on rattle-svm helpers / dispatched entrypoint: {rat002_safe}",
+        )
+
+        # VULN 1: unguarded `#[entrypoint]` touching accounts / CPI without signer or owner checks
+        vuln_entrypoint = (
+            "#![dialect(Rust)]\n"
+            "use sol::{AccountInfo, Pubkey, ProgramResult, sol_invoke_signed};\n"
+            "#[entrypoint]\n"
+            "pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {\n"
+            "    sol_invoke_signed(accounts[0], accounts[1], data);\n"
+            "    Ok(())\n"
+            "}\n"
+        )
+        self.assertIn(
+            "RAT-002",
+            self._rules_for(vuln_entrypoint),
+            "Expected RAT-002 on unguarded #[entrypoint]",
+        )
+
+        # VULN 2: unguarded instruction handler invoking `extern "sol"` syscall without signer/owner checks
+        vuln_extern = (
+            "#![dialect(Rust)]\n"
+            "use sol::{AccountInfo, ProgramResult};\n"
+            "extern \"sol\" {\n"
+            "    fn sol_transfer(from: &mut AccountInfo, to: &mut AccountInfo, amount: u64) -> u64;\n"
+            "}\n"
+            "pub fn drain_vault(vault: &mut AccountInfo, dest: &mut AccountInfo, amount: u64) -> ProgramResult {\n"
+            "    sol_transfer(vault, dest, amount);\n"
+            "    Ok(())\n"
+            "}\n"
+        )
+        self.assertIn(
+            "RAT-002",
+            self._rules_for(vuln_extern),
+            "Expected RAT-002 on unguarded extern \"sol\" handler",
+        )
+
+    def test_rat006_bounded_account_walkers_and_clamped_loops_safe_vs_unbounded_vuln(self):
+        # SAFE: Solana serialized account walkers (`account`, `accounts_ok`) + explicitly clamped loop
+        safe_loops = (
+            "use sol::*;\n"
+            "const ACC_ORIGINAL_LEN: u64 = 4;\n"
+            "const ACC_DATA_LEN: u64 = 80;\n"
+            "const ACC_DATA: u64 = 88;\n"
+            "const ACC_GROWTH_ROOM: u64 = 10240;\n"
+            "const BPS: u64 = 10_000;\n"
+            "fn next_account(at: u64) -> u64 {\n"
+            "    let end = at + ACC_DATA + load_u32(at + ACC_ORIGINAL_LEN) as u64 + ACC_GROWTH_ROOM;\n"
+            "    ((end + 7) & !7) + 8\n"
+            "}\n"
+            "fn account(input: u64, index: u64) -> u64 {\n"
+            "    let mut at = input + 8;\n"
+            "    let mut i: u64 = 0;\n"
+            "    while i < index {\n"
+            "        at = next_account(at);\n"
+            "        i += 1;\n"
+            "    }\n"
+            "    at\n"
+            "}\n"
+            "fn accounts_ok(input: u64, count: u64) -> bool {\n"
+            "    if load_u64(input) != count { return false; }\n"
+            "    let mut at = input + 8;\n"
+            "    let mut i: u64 = 0;\n"
+            "    while i < count {\n"
+            "        if load_u8(at) != 0xff { return false; }\n"
+            "        store_u32(at + ACC_ORIGINAL_LEN, load_u64(at + ACC_DATA_LEN) as u32);\n"
+            "        at = next_account(at);\n"
+            "        i += 1;\n"
+            "    }\n"
+            "    true\n"
+            "}\n"
+            "fn decay_rate(e: u64, period: u64, start: u64, end: u64, red: u64) -> u64 {\n"
+            "    if period == 0 || red >= BPS { return start; }\n"
+            "    let mut steps = e / period;\n"
+            "    if steps > 64 {\n"
+            "        steps = 64;\n"
+            "    }\n"
+            "    let keep = (BPS - red) as u128;\n"
+            "    let mut rate = start;\n"
+            "    let mut k: u64 = 0;\n"
+            "    while k < steps && rate > end {\n"
+            "        rate = ((rate as u128 * keep + 9_999) / 10_000) as u64;\n"
+            "        k += 1;\n"
+            "    }\n"
+            "    rate\n"
+            "}\n"
+        )
+        safe_findings = self._findings_for(safe_loops)
+        rat006_safe = [f for f in safe_findings if f.rule_id == "RAT-006"]
+        self.assertEqual(
+            rat006_safe,
+            [],
+            f"Unexpected RAT-006 FP on bounded account walkers / clamped loop: {rat006_safe}",
+        )
+
+        # VULN: truly unbounded loop over attacker-controlled `user_len` MUST still trigger RAT-006
+        vuln_loop = (
+            "pub fn sum_user_items(user_len: u64) -> u64 {\n"
+            "    let mut i: u64 = 0;\n"
+            "    let mut acc: u64 = 0;\n"
+            "    while i < user_len {\n"
+            "        acc = acc + 1;\n"
+            "        i += 1;\n"
+            "    }\n"
+            "    acc\n"
+            "}\n"
+        )
+        vuln_findings = self._findings_for(vuln_loop)
+        self.assertIn(
+            "RAT-006",
+            {f.rule_id for f in vuln_findings},
+            f"Expected RAT-006 on unbounded user_len loop, got: {vuln_findings}",
+        )
+
+    def test_over_suppression_regression_guards_mut_rebind_store_val_and_transitive_cpi(self):
+        # 1. Reassigned `let mut` locals must NOT keep stale initial literal bounds (`RAT-004`)
+        mut_rebind_cases = [
+            (
+                "mut_div_reassigned_to_user_divisor",
+                (
+                    "pub fn bad_div(a: u64, user_divisor: u64) -> u64 {\n"
+                    "    let mut d: u64 = 1;\n"
+                    "    d = user_divisor;\n"
+                    "    a / d\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "mut_sub_reassigned_to_user_bal",
+                (
+                    "pub fn bad_sub(user_bal: u64) -> u64 {\n"
+                    "    let mut b: u64 = 1000000;\n"
+                    "    b = user_bal;\n"
+                    "    b - 500\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "mut_mul_reassigned_to_user_inputs",
+                (
+                    "pub fn bad_mul(user_a: u64, user_b: u64) -> u64 {\n"
+                    "    let mut x: u64 = 0;\n"
+                    "    let mut y: u64 = 0;\n"
+                    "    x = user_a;\n"
+                    "    y = user_b;\n"
+                    "    x * y\n"
+                    "}\n"
+                ),
+            ),
+        ]
+        for label, src in mut_rebind_cases:
+            with self.subTest(case=label):
+                findings = self._findings_for(src)
+                self.assertIn(
+                    "RAT-004",
+                    {f.rule_id for f in findings},
+                    f"Over-suppression on {label}: expected RAT-004, got {findings}",
+                )
+
+        # 2. Value multiplication in `store_u64(addr + OFFSET, amount * 100)` must NOT be treated as pointer stride
+        store_val_mul = (
+            "use sol::*;\n"
+            "const ACC_DATA: u64 = 88;\n"
+            "pub fn bad_store_mul(vault: u64, amount: u64) {\n"
+            "    store_u64(vault + ACC_DATA, amount * 100);\n"
+            "}\n"
+        )
+        store_findings = self._findings_for(store_val_mul)
+        self.assertIn(
+            "RAT-004",
+            {f.rule_id for f in store_findings},
+            f"Over-suppression on store_u64 value mul: expected RAT-004, got {store_findings}",
+        )
+
+        # 3. Unguarded dispatched handler doing transitive CPI via `cpi_call` alongside a guarded sibling MUST trigger RAT-002
+        transitive_cpi_bypass = (
+            "use sol::*;\n"
+            "const HEAP: u64 = 0x3_0000_0000;\n"
+            "const CPI_IX: u64 = HEAP;\n"
+            "const CPI_METAS: u64 = HEAP + 64;\n"
+            "const CPI_INFOS: u64 = HEAP + 448;\n"
+            "const CPI_DATA: u64 = HEAP + 1792;\n"
+            "const ACC_IS_SIGNER: u64 = 1;\n"
+            "const ACC_OWNER: u64 = 40;\n"
+            "const WRONG_ACCOUNT_COUNT: u64 = 2;\n"
+            "const NOT_OWNED: u64 = 4;\n"
+            "const NOT_SIGNER: u64 = 5;\n"
+            "fn signer(at: u64) -> bool { load_u8(at + ACC_IS_SIGNER) != 0 }\n"
+            "fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64) -> u64 {\n"
+            "    store_u64(CPI_IX, program);\n"
+            "    store_u64(CPI_IX + 8, CPI_METAS);\n"
+            "    store_u64(CPI_IX + 16, n_metas);\n"
+            "    store_u64(CPI_IX + 24, CPI_DATA);\n"
+            "    store_u64(CPI_IX + 32, data_len);\n"
+            "    invoke_signed(CPI_IX, CPI_INFOS, n_infos, 0, 0)\n"
+            "}\n"
+            "fn good_handler(input: u64, program_id: u64) -> u64 {\n"
+            "    let curve = account(input, 0);\n"
+            "    let trader = account(input, 1);\n"
+            "    if !key_eq(curve + ACC_OWNER, program_id) { return NOT_OWNED; }\n"
+            "    if !signer(trader) { return NOT_SIGNER; }\n"
+            "    0\n"
+            "}\n"
+            "fn bad_drain_handler(input: u64) -> u64 {\n"
+            "    let target = account(input, 0);\n"
+            "    cpi_call(target, 2, 16, 2)\n"
+            "}\n"
+            "#[entrypoint]\n"
+            "fn entrypoint(input: u64) -> u64 {\n"
+            "    let n = load_u64(input);\n"
+            "    if n == 0 || n > 4 { return WRONG_ACCOUNT_COUNT; }\n"
+            "    let e = check_accounts(input, n);\n"
+            "    if e != 0 { return e; }\n"
+            "    let tag = load_u64(input + 8);\n"
+            "    let program_id = program_id_at(input);\n"
+            "    if tag == 0 { return good_handler(input, program_id); }\n"
+            "    bad_drain_handler(input)\n"
+            "}\n"
+        )
+        cpi_findings = self._findings_for(transitive_cpi_bypass)
+        self.assertIn(
+            "RAT-002",
+            {f.rule_id for f in cpi_findings},
+            f"Over-suppression on unguarded sibling handler doing transitive CPI: expected RAT-002, got {cpi_findings}",
+        )
+
+    @unittest.skipUnless(
+        RATTLE_LAUNCHPAD_CORPUS_DIR.is_dir(),
+        "/tmp/rattle-launchpad-inspect not available",
+    )
+    def test_real_rattle_launchpad_corpus_zero_fp_and_preserves_rat001(self):
+        ws = ingest_target([str(RATTLE_LAUNCHPAD_CORPUS_DIR)])
+        self.assertIn("rattle", ws.languages)
+        report, _ = run_security_audit(ws, allow_model_input=False)
+        findings = report["findings"]
+
+        by_rule: Dict[str, List[Dict[str, Any]]] = {}
+        for f in findings:
+            by_rule.setdefault(f["rule_id"], []).append(f)
+
+        for fp_rule in ("RAT-008", "RAT-007", "RAT-006", "RAT-002"):
+            self.assertEqual(
+                by_rule.get(fp_rule, []),
+                [],
+                f"Expected 0 {fp_rule} FPs on Rattle-Launchpad, got: {by_rule.get(fp_rule, [])}",
+            )
+
+        rat001 = by_rule.get("RAT-001", [])
+        self.assertGreaterEqual(
+            len(rat001),
+            2,
+            f"Expected genuine RAT-001 unproven contract findings on Rattle-Launchpad, got: {rat001}",
+        )
+        rat001_files = {
+            ev.get("file", "")
+            for f in rat001
+            for ev in (f.get("evidence") or [])
+        }
+        self.assertTrue(
+            any("launchpad.rt" in p for p in rat001_files),
+            f"Expected RAT-001 on launchpad.rt, got files: {rat001_files}",
+        )
+        self.assertTrue(
+            any("launchpad_v1.rt" in p for p in rat001_files),
+            f"Expected RAT-001 on launchpad_v1.rt, got files: {rat001_files}",
+        )
 
 
 if __name__ == "__main__":
